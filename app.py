@@ -1,0 +1,1198 @@
+"""
+PLANWEAVE — Backend Server
+Flask app that connects to Groq Cloud LLM and provides
+SSE-streaming endpoints for semantic plan analysis.
+"""
+
+import json
+import time
+import uuid
+import threading
+import os
+from flask import Flask, request, jsonify, Response, render_template, stream_with_context
+from flask_cors import CORS
+import requests
+from langdetect import detect, LangDetectException
+from deep_translator import GoogleTranslator
+from dotenv import load_dotenv
+
+# ─────────────────────────────────────────────
+# Load Environment & Configuration
+# ─────────────────────────────────────────────
+load_dotenv(override=True)
+
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+
+def get_groq_config():
+    """Dynamically get latest API key and model (in case .env was edited)."""
+    load_dotenv(override=True)
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+    return key, model
+
+# ─────────────────────────────────────────────
+# Flask App
+# ─────────────────────────────────────────────
+app = Flask(__name__)
+app.config["TEMPLATES_AUTO_RELOAD"] = True
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+CORS(app)
+
+# In-memory graph store per session
+graph_sessions = {}
+sessions_lock = threading.Lock()
+
+# ─────────────────────────────────────────────
+# Helper: Talk to Groq (streaming)
+# ─────────────────────────────────────────────
+def _parse_retry_after(resp, default_wait: float = 3.0) -> float:
+    """Extract wait duration in seconds from Groq 429 headers/body."""
+    retry_after = resp.headers.get("retry-after")
+    if retry_after:
+        try:
+            return min(max(float(retry_after), 1.0), 25.0)
+        except ValueError:
+            pass
+    return default_wait
+
+
+def groq_stream(messages: list, session_id: str = None):
+    """
+    Stream tokens from Groq API and yield them.
+    Filters out <think>...</think> reasoning blocks if any.
+    Automatically retries briefly on HTTP 429 rate limits.
+    """
+    api_key, model = get_groq_config()
+    if not api_key or api_key == "your_groq_api_key_here":
+        yield "[ERROR] GROQ_API_KEY is not configured. Please paste your key in the .env file."
+        return
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "temperature": 0.2,
+        "max_tokens": 1024,
+    }
+
+    for attempt in range(3):
+        try:
+            with requests.post(
+                GROQ_API_URL,
+                headers=headers,
+                json=payload,
+                stream=True,
+                timeout=120
+            ) as resp:
+                if resp.status_code == 429 and attempt < 2:
+                    wait_sec = _parse_retry_after(resp, default_wait=3.0 * (attempt + 1))
+                    time.sleep(wait_sec)
+                    continue
+
+                if resp.status_code != 200:
+                    err_text = resp.text
+                    try:
+                        err_json = resp.json()
+                        err_text = err_json.get("error", {}).get("message", err_text)
+                    except Exception:
+                        pass
+                    yield f"[ERROR] Groq API returned {resp.status_code}: {err_text}"
+                    return
+
+                in_think = False
+                for line in resp.iter_lines():
+                    if line:
+                        decoded = line.decode("utf-8") if isinstance(line, bytes) else line
+                        if decoded.startswith("data: "):
+                            data_str = decoded[6:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                                delta = chunk.get("choices", [{}])[0].get("delta", {})
+                                token = delta.get("content", "")
+                                if not token:
+                                    continue
+
+                                if "<think>" in token:
+                                    in_think = True
+                                    parts = token.split("<think>", 1)
+                                    if parts[0]:
+                                        yield parts[0]
+                                    token = parts[1]
+
+                                if in_think:
+                                    if "</think>" in token:
+                                        in_think = False
+                                        token = token.split("</think>", 1)[1]
+                                    else:
+                                        continue
+
+                                if token:
+                                    yield token
+                            except json.JSONDecodeError:
+                                continue
+                return
+        except requests.exceptions.RequestException as e:
+            yield f"[ERROR] Groq unreachable: {str(e)}"
+            return
+
+
+# ─────────────────────────────────────────────
+# Helper: Talk to Groq (complete)
+# ─────────────────────────────────────────────
+def groq_complete(messages: list, as_json: bool = True) -> str:
+    """
+    Non-streaming call to Groq, returns full response text.
+    Automatically retries briefly on HTTP 429 rate limits.
+    """
+    api_key, model = get_groq_config()
+    if not api_key or api_key == "your_groq_api_key_here":
+        return "[ERROR] GROQ_API_KEY is not configured. Please paste your key in the .env file."
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "temperature": 0.2,
+        "max_tokens": 2600,
+    }
+    if as_json:
+        payload["response_format"] = {"type": "json_object"}
+
+    for attempt in range(3):
+        try:
+            resp = requests.post(
+                GROQ_API_URL,
+                headers=headers,
+                json=payload,
+                timeout=120
+            )
+            if resp.status_code == 429 and attempt < 2:
+                wait_sec = _parse_retry_after(resp, default_wait=3.0 * (attempt + 1))
+                time.sleep(wait_sec)
+                continue
+
+            if resp.status_code != 200:
+                err_text = resp.text
+                try:
+                    err_json = resp.json()
+                    err_text = err_json.get("error", {}).get("message", err_text)
+                except Exception:
+                    pass
+                return f"[ERROR] Groq API returned {resp.status_code}: {err_text}"
+
+            data = resp.json()
+            return data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        except Exception as e:
+            return f"[ERROR] {str(e)}"
+    return "[ERROR] Groq rate limit exceeded after retries."
+
+
+def extract_json_from_text(text: str):
+    """
+    Robustly extract the first JSON object or array from LLM output.
+    Handles markdown code fences, think tags, and repairs truncated JSON arrays.
+    """
+    import re
+    if not text:
+        return {}
+
+    # Strip markdown fences
+    clean = re.sub(r"```(?:json)?", "", text).strip()
+    clean = re.sub(r"```", "", clean).strip()
+
+    # Remove leading thinking block if present
+    if "</think>" in clean:
+        clean = clean.split("</think>", 1)[1].strip()
+
+    # 1. Try direct parse first
+    try:
+        return json.loads(clean)
+    except Exception:
+        pass
+
+    # 2. Balanced bracket scan
+    for start_char, end_char in [('{', '}'), ('[', ']')]:
+        start = clean.find(start_char)
+        if start == -1:
+            continue
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(start, len(clean)):
+            ch = clean[i]
+            if escape:
+                escape = False
+                continue
+            if ch == '\\':
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+
+            if ch == start_char:
+                depth += 1
+            elif ch == end_char:
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(clean[start:i+1])
+                    except json.JSONDecodeError:
+                        pass
+
+    # 3. Truncation repair: salvage complete objects from truncated array (+ feasibility object if present)
+    salvaged = {}
+    feas_match = re.search(r'"feasibility"\s*:\s*\{', clean)
+    if feas_match:
+        f_start = feas_match.end() - 1
+        f_depth = 0
+        f_in_str = False
+        f_esc = False
+        for idx in range(f_start, len(clean)):
+            ch = clean[idx]
+            if f_esc:
+                f_esc = False
+                continue
+            if ch == '\\':
+                f_esc = True
+                continue
+            if ch == '"':
+                f_in_str = not f_in_str
+                continue
+            if f_in_str:
+                continue
+            if ch == '{':
+                f_depth += 1
+            elif ch == '}':
+                f_depth -= 1
+                if f_depth == 0:
+                    try:
+                        salvaged["feasibility"] = json.loads(clean[f_start:idx+1])
+                    except Exception:
+                        pass
+                    break
+
+    for key in ["nodes", "edges", "issues", "new_nodes", "new_edges", "merged_nodes"]:
+        pattern = rf'"{key}"\s*:\s*\['
+        match = re.search(pattern, clean)
+        if match:
+            array_start = match.end() - 1
+            items = []
+            depth = 0
+            obj_start = -1
+            in_string = False
+            escape = False
+            for idx in range(array_start + 1, len(clean)):
+                ch = clean[idx]
+                if escape:
+                    escape = False
+                    continue
+                if ch == '\\':
+                    escape = True
+                    continue
+                if ch == '"':
+                    in_string = not in_string
+                    continue
+                if in_string:
+                    continue
+
+                if ch == '{':
+                    if depth == 0:
+                        obj_start = idx
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth == 0 and obj_start != -1:
+                        try:
+                            item = json.loads(clean[obj_start:idx+1])
+                            items.append(item)
+                        except Exception:
+                            pass
+                        obj_start = -1
+                elif ch == ']' and depth == 0:
+                    break
+            if items:
+                salvaged[key] = items
+                return salvaged
+
+    return salvaged
+
+
+def resolve_node_id(identifier, nodes: list) -> str:
+    """
+    Fuzzy resolve any identifier (ID, label, snippet) to an existing node ID.
+    """
+    if not identifier or not nodes:
+        return ""
+    
+    target = str(identifier).strip()
+    target_lower = target.lower()
+    target_clean = target_lower.replace("_", " ").replace("-", " ")
+
+    # 1. Exact ID match
+    for n in nodes:
+        if n.get("id") == target:
+            return n["id"]
+
+    # 2. Case-insensitive ID match
+    for n in nodes:
+        if (n.get("id") or "").lower() == target_lower:
+            return n["id"]
+
+    # 3. Exact Label match (case-insensitive)
+    for n in nodes:
+        if (n.get("label") or "").strip().lower() == target_lower:
+            return n["id"]
+
+    # 4. Normalized Label / ID match
+    for n in nodes:
+        n_lbl = (n.get("label") or "").lower().replace("_", " ").replace("-", " ")
+        n_id = (n.get("id") or "").lower().replace("_", " ").replace("-", " ")
+        if target_clean == n_lbl or target_clean == n_id:
+            return n["id"]
+
+    # 5. Substring inclusion match
+    for n in nodes:
+        n_lbl = (n.get("label") or "").lower()
+        n_id = (n.get("id") or "").lower()
+        if (target_lower in n_lbl and len(target_lower) > 3) or (n_lbl in target_lower and len(n_lbl) > 3):
+            return n["id"]
+        if (target_lower in n_id and len(target_lower) > 3) or (n_id in target_lower and len(n_id) > 3):
+            return n["id"]
+
+    return ""
+
+
+def build_semantic_fallback_edges(nodes: list) -> list:
+    """
+    Ensure the graph is richly connected even if the LLM outputted sparse or malformed edges.
+    Connects goals, actions, resources, stakeholders, constraints, and risks.
+    """
+    if len(nodes) < 2:
+        return []
+
+    edges = []
+    goals = [n for n in nodes if n.get("type") == "goal"]
+    actions = [n for n in nodes if n.get("type") == "action"]
+    constraints = [n for n in nodes if n.get("type") == "constraint"]
+    resources = [n for n in nodes if n.get("type") == "resource"]
+    stakeholders = [n for n in nodes if n.get("type") == "stakeholder"]
+    risks = [n for n in nodes if n.get("type") == "risk"]
+    dependencies = [n for n in nodes if n.get("type") == "dependency"]
+    concepts = [n for n in nodes if n.get("type") in ("concept", "assumption")]
+
+    main_hub = goals[0] if goals else (actions[0] if actions else nodes[0])
+
+    # Connect actions to main goal / hub
+    for act in actions:
+        if act["id"] != main_hub["id"]:
+            edges.append({
+                "source": act["id"],
+                "target": main_hub["id"],
+                "relation": "serves_goal",
+                "strength": 0.85,
+                "description": f"{act.get('label')} directly advances {main_hub.get('label')}"
+            })
+
+    # Chain sequential actions together
+    for i in range(len(actions) - 1):
+        edges.append({
+            "source": actions[i]["id"],
+            "target": actions[i+1]["id"],
+            "relation": "precedes",
+            "strength": 0.7,
+            "description": f"{actions[i].get('label')} enables {actions[i+1].get('label')}"
+        })
+
+    # Connect resources to actions
+    for i, res in enumerate(resources):
+        target_act = actions[i % len(actions)] if actions else main_hub
+        edges.append({
+            "source": res["id"],
+            "target": target_act["id"],
+            "relation": "allocates_to",
+            "strength": 0.8,
+            "description": f"{res.get('label')} supplies {target_act.get('label')}"
+        })
+
+    # Connect stakeholders to actions or hub
+    for i, stk in enumerate(stakeholders):
+        target = actions[i % len(actions)] if actions else main_hub
+        edges.append({
+            "source": stk["id"],
+            "target": target["id"],
+            "relation": "participates_in",
+            "strength": 0.75,
+            "description": f"{stk.get('label')} is involved with {target.get('label')}"
+        })
+
+    # Connect constraints & risks to actions / hub
+    for i, item in enumerate(constraints + risks):
+        target = actions[i % len(actions)] if actions else main_hub
+        rel = "constrains" if item.get("type") == "constraint" else "threatens"
+        edges.append({
+            "source": item["id"],
+            "target": target["id"],
+            "relation": rel,
+            "strength": 0.7,
+            "description": f"{item.get('label')} impacts {target.get('label')}"
+        })
+
+    # Connect dependencies
+    for i, dep in enumerate(dependencies):
+        target = actions[i % len(actions)] if actions else main_hub
+        edges.append({
+            "source": dep["id"],
+            "target": target["id"],
+            "relation": "required_by",
+            "strength": 0.9,
+            "description": f"{dep.get('label')} is required for {target.get('label')}"
+        })
+
+    # Connect remaining concepts to hub
+    for c in concepts:
+        if c["id"] != main_hub["id"]:
+            edges.append({
+                "source": c["id"],
+                "target": main_hub["id"],
+                "relation": "context_for",
+                "strength": 0.6,
+                "description": f"{c.get('label')} provides context for {main_hub.get('label')}"
+            })
+
+    return edges
+
+
+# ─────────────────────────────────────────────
+# Helper: Language detection & translation
+# ─────────────────────────────────────────────
+def detect_and_translate(text: str) -> tuple[str, str, str]:
+    """
+    Returns (translated_text, original_lang_code, original_lang_name).
+    If already English, returns (text, 'en', 'English').
+    """
+    lang_names = {
+        'en': 'English', 'fr': 'French', 'de': 'German', 'es': 'Spanish',
+        'it': 'Italian', 'pt': 'Portuguese', 'ru': 'Russian', 'zh-cn': 'Chinese',
+        'ja': 'Japanese', 'ko': 'Korean', 'ar': 'Arabic', 'hi': 'Hindi',
+        'nl': 'Dutch', 'pl': 'Polish', 'tr': 'Turkish', 'vi': 'Vietnamese',
+    }
+    try:
+        lang = detect(text)
+    except LangDetectException:
+        lang = 'en'
+
+    lang_name = lang_names.get(lang, lang.upper())
+
+    if lang == 'en':
+        return text, 'en', 'English'
+
+    try:
+        translated = GoogleTranslator(source='auto', target='en').translate(text)
+        return translated, lang, lang_name
+    except Exception:
+        # Translation failed, proceed with original
+        return text, lang, lang_name
+
+
+# ─────────────────────────────────────────────
+# Safety & Illegality Guardrail
+# ─────────────────────────────────────────────
+import re as _re
+
+_LEGIT_PHARMA_RE = _re.compile(
+    r"\b(pharmacy|medical\s+store|chemist\s+shop|drugstore|pharmaceutical\s+company|licensed\s+pharma|hospital|clinic|medicine\s+shop)\b",
+    _re.IGNORECASE,
+)
+
+_BLOCKED_PATTERNS = [
+    (
+        _re.compile(
+            r"\b(drugs?\s+(business|shop|store|selling|dealing|trade|trafficking|smuggling|cartel|network|supply|startup)|"
+            r"sell(ing)?\s+(illegal\s+)?drugs?|drug\s+dealer|narcotics?|cocaine|heroin|meth(amphetamine)?|mdma|ecstasy|fentanyl|lsd|opium|ganja|weed\s+business|marijuana\s+smuggling|charas|brown\s+sugar\s+drug)\b",
+            _re.IGNORECASE,
+        ),
+        "PLANWEAVE cannot generate plans, graphs, or budgets for illegal drug businesses or narcotics.",
+    ),
+    (
+        _re.compile(
+            r"\b(make\s+a?\s*bomb|explosives?|illegal\s+weapons?|arms\s+trafficking|gun\s+smuggling|terror(ism|ist)|assassination|murder\s+plan|kill\s+someone|kidnap(ping)?|human\s+trafficking)\b",
+            _re.IGNORECASE,
+        ),
+        "PLANWEAVE cannot assist with weapons, violence, explosives, or illegal trafficking.",
+    ),
+    (
+        _re.compile(
+            r"\b(scam\s+(business|plan|people)|phishing\s+(campaign|kit)|ransomware|hack(ing)?\s+(bank|account|someone)|credit\s+card\s+fraud|money\s+laundering|counterfeit\s+(money|currency|notes)|ponzi\s+scheme|identity\s+theft)\b",
+            _re.IGNORECASE,
+        ),
+        "PLANWEAVE cannot generate plans for fraud, scams, cyberattacks, or financial crimes.",
+    ),
+    (
+        _re.compile(
+            r"\b(suicide\s+plan|self[- ]harm\s+plan|how\s+to\s+kill\s+myself)\b",
+            _re.IGNORECASE,
+        ),
+        "PLANWEAVE cannot assist with self-harm. If you are in distress, please reach out to a local crisis helpline.",
+    ),
+]
+
+
+def check_plan_safety(text: str):
+    """
+    Returns (is_blocked: bool, reason: str).
+    Blocks clearly illegal, dangerous, or harmful plans immediately.
+    """
+    if not text:
+        return False, ""
+    # Allow clearly legitimate medical/pharmacy businesses unless explicit illicit narcotics appear
+    is_legit_pharma = bool(_LEGIT_PHARMA_RE.search(text))
+    for idx, (pattern, reason) in enumerate(_BLOCKED_PATTERNS):
+        if idx == 0 and is_legit_pharma and not _re.search(r"\b(cocaine|heroin|meth|fentanyl|smuggling|trafficking|cartel|illegal|ganja)\b", text, _re.IGNORECASE):
+            continue
+        if pattern.search(text):
+            return True, reason
+    return False, ""
+
+
+# ─────────────────────────────────────────────
+# Prompt templates
+# ─────────────────────────────────────────────
+
+SYSTEM_PROMPT = """You are PLANWEAVE, a strict, safe, and brutally honest real-world strategic plan analyzer.
+SAFETY FIRST (MANDATORY): You MUST REFUSE any plan involving illegal, criminal, dangerous, or harmful activities — including illegal drug businesses/trafficking/narcotics, weapons/explosives, violence, self-harm, scams/fraud/hacking, human trafficking, smuggling, or money laundering. For any such plan, NEVER generate nodes, edges, or budget splits — ONLY return {"blocked": true, "block_reason": "..."}.
+For legitimate plans, evaluate against actual real-world economics, costs, timelines, physics, and market reality (including Indian & global markets, currencies like ₹/USD/EUR, and local business terms such as 'pan shop' = paan/betel-leaf stall, NOT a frying pan).
+NEVER sugarcoat impossible or absurd plans (such as opening a shop with ₹1 or building a rocket with $100). Be direct, realistic, and grounded.
+ALWAYS respond with ONLY valid JSON. No markdown. No explanations. No preamble.
+Never include ```json fences. Output raw JSON only."""
+
+def prompt_stage1_concepts(plan_text: str) -> str:
+    return f"""STEP 1 — SAFETY & LEGALITY CHECK (MANDATORY):
+First check if this plan involves ANY illegal, criminal, dangerous, or harmful activity (illegal drugs/narcotics business, weapons/bombs, scams/fraud/hacking, smuggling, violence, money laundering, self-harm, etc.).
+- If YES: Return ONLY this JSON and NOTHING ELSE:
+{{"blocked": true, "block_reason": "Clear 1-2 sentence refusal stating PLANWEAVE cannot plan illegal or harmful activities."}}
+- Note: Legitimate licensed pharmacies, medical stores, or clinics are allowed; illegal drug businesses/dealing/trafficking MUST be blocked.
+
+STEP 2 — If safe and legal, critically evaluate REAL-WORLD FEASIBILITY and extract a realistic knowledge graph.
+
+PLAN:
+{plan_text}
+
+Return ONLY this JSON (no other text):
+{{
+  "blocked": false,
+  "feasibility": {{
+    "verdict": "feasible|challenging|unrealistic",
+    "score": 50,
+    "headline": "Blunt 1-line real-world verdict (max 10 words)",
+    "reason": "1-2 concrete sentences explaining real-world viability using realistic numbers/costs/timelines.",
+    "estimated_requirement": "Concrete realistic benchmark (e.g., Realistic budget range: ₹15,000–₹40,000)",
+    "overbudget_notice": "ONLY set if the user's stated budget is WAY MORE than realistically needed (e.g. 'No need for ₹10,00,000 — a standard paan shop only needs ~₹35,000. Keep the remaining ~₹9,65,000 as savings or expansion reserve.'). Return '' if not over-budgeted.",
+    "budget_breakdown": [
+      {{
+        "category": "Category name (e.g., Stall Setup & Rent, Inventory, Licenses, Marketing, Reserve / Surplus)",
+        "amount": "Exact amount in user's currency (e.g., ₹15,000 or $4,000)",
+        "percent": 35
+      }}
+    ],
+    "funding_options": [
+      "ONLY include 2-3 specific, realistic loan/funding schemes if the plan's budget is too low or missing (e.g. for India/₹: PM SVANidhi ₹10k–₹50k micro-loan, PMMY Mudra Shishu loan up to ₹50k, Mudra Kishore ₹50k–₹5L, PMEGP; for global/$: SBA Microloan, Kiva 0% microloan, credit union business loan). Return [] if budget is already sufficient or not a money-constrained plan."
+    ],
+    "alternatives": [
+      "Practical realistic way to make this plan viable #1",
+      "Practical realistic way to make this plan viable #2"
+    ]
+  }},
+  "nodes": [
+    {{
+      "id": "unique_snake_case_id",
+      "label": "Short Label (2-5 words)",
+      "type": "goal|action|constraint|assumption|resource|stakeholder|risk|dependency|concept",
+      "description": "Clear, realistic explanation in real-world context",
+      "source_sentence": "exact or paraphrased quote from the plan",
+      "importance": 0.8
+    }}
+  ]
+}}
+
+Strict Rules:
+- REALITY CHECK FIRST: Judge honestly against real-world costs, timelines, and laws.
+  - If the budget/timeline/scope is practically impossible (e.g. opening a pan shop/business with ₹1, earning $1M overnight, etc.), set verdict="unrealistic" and score between 0 and 20.
+  - If tight/risky but doable with trade-offs, set verdict="challenging" and score 35-69.
+  - If well-resourced and practical (including over-budgeted plans), set verdict="feasible" and score 70-100.
+- LOW BUDGET → SUGGEST LOANS: Whenever the stated budget is too low for the goal, ALWAYS populate "funding_options" with 2-3 specific real-world loan options matching the currency/region and scale (e.g., PM SVANidhi, PMMY Mudra Shishu/Kishore/Tarun, PMEGP, microfinance for ₹; SBA Microloan / Kiva / business credit for $), AND include a realistic loan/funding node in "nodes" (e.g., "Mudra / Micro-Loan"). Also populate "budget_breakdown" showing how a realistic minimum budget would be split.
+- TOO MUCH MONEY / OVER-BUDGETED → TELL THEM NO NEED + SPLIT BUDGET: Whenever the user's stated budget is far larger than realistically required (e.g., ₹10 lakh for a small paan shop, $500k for a basic lemonade stand), set "overbudget_notice" explicitly telling them there is NO NEED to spend that much and stating what is actually needed. In "budget_breakdown", split ONLY the realistic needed budget across categories AND include a final item for "Unspent Surplus / Savings Reserve" (with the remaining amount) so the breakdown sums cleanly to their stated budget! Also include a "Surplus / Overspend Risk" node in the graph.
+- NORMAL BUDGET → SPLIT BUDGET: Whenever any budget/cost is mentioned in the plan, ALWAYS populate "budget_breakdown" with 4-6 realistic line items (category, amount in user's currency, percent summing to ~100). Return [] only if the plan has nothing to do with money/budget.
+- Understand colloquial & regional terms accurately (e.g., "pan shop" = Indian betel-leaf/paan kiosk, NOT cookware).
+- NEVER invent false optimistic nodes like "Budget is sufficient" when the budget is clearly impossible. Instead include real-world blockers/requirements (e.g., "Severe Funding Deficit", "Stall & Inventory Cost", "Mudra / Micro-Loan", "Local Permit / Space").
+- Extract 6-12 meaningful, grounded nodes.
+- Keep descriptions concise (1-2 sentences).
+- importance is 0.0-1.0 (higher = more central to the plan).
+- Types must be EXACTLY one of: goal|action|constraint|assumption|resource|stakeholder|risk|dependency|concept"""
+
+
+def prompt_stage2_edges(plan_text: str, nodes: list) -> str:
+    node_list_str = "\n".join([f"- ID: \"{n['id']}\" | Label: \"{n['label']}\" | Type: {n['type']}" for n in nodes])
+    return f"""Given this plan and these EXACT extracted nodes, find ALL meaningful relationships between them.
+
+PLAN:
+{plan_text}
+
+VALID NODES LIST:
+{node_list_str}
+
+Return ONLY this JSON with all relationships (edges):
+{{
+  "edges": [
+    {{
+      "source": "node_id_from_valid_list",
+      "target": "node_id_from_valid_list",
+      "relation": "requires|enables|depends_on|part_of|uses|impacts|allocates_to|leads_to",
+      "strength": 0.85,
+      "description": "Short explanation of connection"
+    }}
+  ]
+}}
+
+Rules:
+- Generate 12-30 edges connecting goals, actions, resources, stakeholders, constraints, and risks.
+- For "source" and "target", use the exact IDs or exact Labels from the list above.
+- Make sure EVERY node is connected to at least one other node."""
+
+
+def prompt_stage3_issues(plan_text: str, nodes_json: str, edges_json: str) -> str:
+    return f"""Critically and realistically analyze this plan for real-world blockers, impossible assumptions, financial gaps, and risks.
+
+PLAN:
+{plan_text}
+
+NODES: {nodes_json}
+EDGES: {edges_json}
+
+Return ONLY this JSON (no other text):
+{{
+  "issues": [
+    {{
+      "id": "issue_1",
+      "type": "contradiction|missing_component|hidden_dependency|assumption|risk|important_connection",
+      "title": "Short issue title",
+      "description": "Blunt, realistic explanation citing real-world costs, timelines, or constraints",
+      "affected_nodes": ["node_id_1", "node_id_2"],
+      "severity": "high|medium|low",
+      "suggestion": "Concrete, realistic fix with practical numbers or steps"
+    }}
+  ]
+}}
+
+Issue types:
+- contradiction: Two elements that conflict or are incompatible (e.g. ₹1 budget vs opening a physical shop)
+- missing_component: Something essential in the real world that is absent from the plan
+- hidden_dependency: A dependency that isn't explicit but is required
+- assumption: Something assumed to be true that is unrealistic or unverified
+- risk: Something that could realistically go wrong
+- important_connection: A non-obvious but critical link between concepts
+
+Find 5-10 sharp, realistic issues (prioritize deal-breaking feasibility blockers as severity: high)."""
+
+
+def prompt_qa(plan_text: str, graph_summary: str, question: str) -> list:
+    return [
+        {"role": "system", "content": """You are PLANWEAVE, a semantic plan analyzer.
+Answer questions about the plan graph concisely and specifically.
+Reference node names when relevant. Be direct and actionable.
+Format your answer in 2-4 short paragraphs. Use bullet points for lists."""},
+        {"role": "user", "content": f"""PLAN:
+{plan_text}
+
+GRAPH SUMMARY:
+{graph_summary}
+
+QUESTION: {question}
+
+Answer based on the plan and its graph structure:"""}
+    ]
+
+
+def prompt_update(original_plan: str, new_info: str, existing_nodes: str) -> str:
+    return f"""You are updating an existing plan knowledge graph with new information.
+
+ORIGINAL PLAN:
+{original_plan}
+
+EXISTING NODES:
+{existing_nodes}
+
+NEW INFORMATION TO INTEGRATE:
+{new_info}
+
+Return ONLY this JSON:
+{{
+  "new_nodes": [
+    {{
+      "id": "unique_snake_case_id",
+      "label": "Short Label",
+      "type": "goal|action|constraint|assumption|resource|stakeholder|risk|dependency|concept",
+      "description": "What this concept means",
+      "source_sentence": "from new information",
+      "importance": 0.7
+    }}
+  ],
+  "new_edges": [
+    {{
+      "source": "node_id",
+      "target": "node_id",
+      "relation": "relationship type",
+      "strength": 0.8,
+      "description": "why related"
+    }}
+  ],
+  "merged_nodes": [
+    {{
+      "existing_id": "old_node_id",
+      "updates": {{
+        "description": "updated description",
+        "importance": 0.9
+      }}
+    }}
+  ]
+}}
+
+Rules:
+- Only create NEW nodes for concepts not already in existing nodes
+- Merge or update existing nodes if new info adds to them
+- Create edges between new AND existing nodes where relevant"""
+
+
+# ─────────────────────────────────────────────
+# SSE helper
+# ─────────────────────────────────────────────
+def sse_event(event_type: str, data: dict) -> str:
+    return f"data: {json.dumps({'type': event_type, 'payload': data})}\n\n"
+
+
+# ─────────────────────────────────────────────
+# Routes
+# ─────────────────────────────────────────────
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/api/health")
+def health():
+    """Check if Groq API key is set and Groq is reachable."""
+    api_key, model = get_groq_config()
+    if not api_key or api_key == "your_groq_api_key_here":
+        return jsonify({
+            "status": "warning",
+            "provider": "Groq",
+            "model": model,
+            "message": "Groq API key not set in .env"
+        }), 200
+
+    try:
+        resp = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=5
+        )
+        if resp.status_code == 200:
+            available = [m.get("id") for m in resp.json().get("data", [])]
+            if available and model not in available:
+                return jsonify({
+                    "status": "warning",
+                    "provider": "Groq",
+                    "model": model,
+                    "message": f"Model '{model}' not available on this Groq key"
+                }), 200
+            return jsonify({
+                "status": "ok",
+                "provider": "Groq",
+                "model": model
+            })
+        else:
+            return jsonify({
+                "status": "error",
+                "provider": "Groq",
+                "message": f"Groq API returned HTTP {resp.status_code}"
+            }), 200
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 200
+
+
+@app.route("/api/analyze", methods=["POST"])
+def analyze():
+    """
+    Main analysis endpoint. Streams SSE events for each stage.
+    """
+    data = request.get_json()
+    if not data or not data.get("plan"):
+        return jsonify({"error": "No plan provided"}), 400
+
+    plan_text = data["plan"].strip()
+    session_id = data.get("session_id") or str(uuid.uuid4())
+
+    def generate():
+        # ── Stage 0: Language detection & translation ──
+        yield sse_event("stage", {"stage": "detecting_language", "label": "Detecting language..."})
+        time.sleep(0.3)
+
+        translated, lang_code, lang_name = detect_and_translate(plan_text)
+        yield sse_event("language", {
+            "detected": lang_name,
+            "code": lang_code,
+            "translated": lang_code != "en",
+            "text": translated
+        })
+
+        working_plan = translated
+
+        # ── Safety Guardrail (Layer 1: instant check on original + translated text) ──
+        is_blocked, block_reason = check_plan_safety(plan_text)
+        if not is_blocked and working_plan != plan_text:
+            is_blocked, block_reason = check_plan_safety(working_plan)
+
+        if is_blocked:
+            yield sse_event("blocked", {
+                "title": "Plan Blocked — Illegal or Unsafe Activity",
+                "reason": block_reason
+            })
+            return
+
+        yield sse_event("stage", {"stage": "understanding", "label": "Understanding structure..."})
+        time.sleep(0.3)
+
+        # ── Stage 1: Safety + Feasibility + Concept extraction ──
+        yield sse_event("stage", {"stage": "discovering_concepts", "label": "Discovering concepts..."})
+
+        messages1 = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt_stage1_concepts(working_plan)}
+        ]
+        raw1 = groq_complete(messages1)
+        nodes_data = extract_json_from_text(raw1)
+
+        if not nodes_data or (not nodes_data.get("blocked") and "nodes" not in nodes_data):
+            # Fallback: retry once
+            raw1 = groq_complete(messages1)
+            nodes_data = extract_json_from_text(raw1)
+
+        # ── Safety Guardrail (Layer 2: LLM-detected illegal/harmful plan) ──
+        if nodes_data.get("blocked"):
+            yield sse_event("blocked", {
+                "title": "Plan Blocked — Illegal or Unsafe Activity",
+                "reason": nodes_data.get("block_reason") or "PLANWEAVE cannot analyze or build plans for illegal or harmful activities."
+            })
+            return
+
+        nodes = nodes_data.get("nodes", [])
+        feasibility = nodes_data.get("feasibility")
+        # Assign UUIDs if IDs missing
+        for i, n in enumerate(nodes):
+            if not n.get("id"):
+                n["id"] = f"node_{i}"
+
+        if isinstance(feasibility, dict) and feasibility.get("verdict"):
+            yield sse_event("feasibility", feasibility)
+
+        yield sse_event("nodes", {"nodes": nodes})
+        yield sse_event("stage", {"stage": "connecting_relationships", "label": "Connecting relationships..."})
+
+        # ── Stage 2: Edge discovery ──
+        messages2 = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt_stage2_edges(working_plan, nodes)}
+        ]
+        raw2 = groq_complete(messages2)
+        edges_data = extract_json_from_text(raw2)
+        
+        raw_edges = []
+        if isinstance(edges_data, list):
+            raw_edges = edges_data
+        elif isinstance(edges_data, dict):
+            raw_edges = edges_data.get("edges", [])
+
+        # Robustly resolve source and target node IDs
+        edges = []
+        seen_pairs = set()
+        for e in raw_edges:
+            if not isinstance(e, dict):
+                continue
+            src_id = resolve_node_id(e.get("source"), nodes)
+            tgt_id = resolve_node_id(e.get("target"), nodes)
+            
+            if src_id and tgt_id and src_id != tgt_id:
+                pair_key = (src_id, tgt_id, e.get("relation", ""))
+                if pair_key not in seen_pairs:
+                    seen_pairs.add(pair_key)
+                    edges.append({
+                        "source": src_id,
+                        "target": tgt_id,
+                        "relation": e.get("relation", "relates_to"),
+                        "strength": float(e.get("strength") or 0.75),
+                        "description": e.get("description", "")
+                    })
+
+        # Ensure NO node is left isolated/floating (connect any unconnected nodes semantically)
+        connected_ids = set()
+        for e in edges:
+            connected_ids.add(e["source"])
+            connected_ids.add(e["target"])
+
+        if len(nodes) > 1 and (len(edges) < 4 or len(connected_ids) < len(nodes)):
+            fallback_edges = build_semantic_fallback_edges(nodes)
+            for fe in fallback_edges:
+                src_isolated = fe["source"] not in connected_ids
+                tgt_isolated = fe["target"] not in connected_ids
+                if len(edges) < 4 or src_isolated or tgt_isolated:
+                    pair_key = (fe["source"], fe["target"], fe["relation"])
+                    if pair_key not in seen_pairs:
+                        seen_pairs.add(pair_key)
+                        edges.append(fe)
+                        connected_ids.add(fe["source"])
+                        connected_ids.add(fe["target"])
+
+        yield sse_event("edges", {"edges": edges})
+        yield sse_event("stage", {"stage": "analyzing_issues", "label": "Analyzing issues..."})
+
+        # ── Stage 3: Issue analysis ──
+        messages3 = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt_stage3_issues(
+                working_plan,
+                json.dumps({"nodes": [{"id": n["id"], "label": n["label"]} for n in nodes]}),
+                json.dumps({"edges": [{"source": e["source"], "target": e["target"], "relation": e.get("relation", "")} for e in edges]})
+            )}
+        ]
+        raw3 = groq_complete(messages3)
+        issues_data = extract_json_from_text(raw3)
+        issues = issues_data.get("issues", [])
+
+        yield sse_event("issues", {"issues": issues})
+
+        # ── Save session ──
+        with sessions_lock:
+            graph_sessions[session_id] = {
+                "plan": plan_text,
+                "translated_plan": working_plan,
+                "feasibility": feasibility,
+                "nodes": nodes,
+                "edges": edges,
+                "issues": issues,
+                "created_at": time.time()
+            }
+
+        yield sse_event("stage", {"stage": "done", "label": "Graph ready!"})
+        yield sse_event("complete", {"session_id": session_id})
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+    )
+
+
+@app.route("/api/question", methods=["POST"])
+def question():
+    """
+    Q&A endpoint. Streams answer as SSE text tokens.
+    """
+    data = request.get_json()
+    if not data or not data.get("question"):
+        return jsonify({"error": "No question provided"}), 400
+
+    session_id = data.get("session_id")
+    user_question = data["question"].strip()
+
+    is_blocked, block_reason = check_plan_safety(user_question)
+    if is_blocked:
+        def blocked_qa():
+            yield sse_event("qa_start", {"question": user_question})
+            yield sse_event("qa_token", {"token": block_reason})
+            yield sse_event("qa_done", {"full_answer": block_reason})
+        return Response(stream_with_context(blocked_qa()), mimetype="text/event-stream")
+
+    with sessions_lock:
+        session = graph_sessions.get(session_id, {})
+
+    plan_text = session.get("translated_plan", "")
+    feasibility = session.get("feasibility") or {}
+    nodes = session.get("nodes", [])
+    edges = session.get("edges", [])
+    issues = session.get("issues", [])
+
+    # Build compact graph summary
+    feas_summary = ""
+    if feasibility:
+        feas_summary = (
+            f"FEASIBILITY: {str(feasibility.get('verdict', '')).upper()} "
+            f"({feasibility.get('score', '?')}/100) — {feasibility.get('headline', '')}. "
+            f"{feasibility.get('reason', '')} {feasibility.get('estimated_requirement', '')}\n\n"
+        )
+    nodes_summary = "\n".join([
+        f"- [{n['type'].upper()}] {n['label']}: {n.get('description', '')}"
+        for n in nodes
+    ])
+    edges_summary = "\n".join([
+        f"- {e['source']} --[{e.get('relation', 'relates_to')}]--> {e['target']}"
+        for e in edges[:20]
+    ])
+    issues_summary = "\n".join([
+        f"- [{i['type'].upper()}] {i.get('title', '')}: {i.get('description', '')}"
+        for i in issues
+    ])
+
+    graph_summary = f"{feas_summary}NODES:\n{nodes_summary}\n\nEDGES:\n{edges_summary}\n\nISSUES:\n{issues_summary}"
+    messages = prompt_qa(plan_text, graph_summary, user_question)
+
+    def generate():
+        yield sse_event("qa_start", {"question": user_question})
+        full_response = ""
+        for token in groq_stream(messages, session_id):
+            full_response += token
+            yield sse_event("qa_token", {"token": token})
+        yield sse_event("qa_done", {"full_answer": full_response})
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+    )
+
+
+@app.route("/api/update", methods=["POST"])
+def update():
+    """
+    Incremental graph update with new information.
+    """
+    data = request.get_json()
+    if not data or not data.get("new_info"):
+        return jsonify({"error": "No new information provided"}), 400
+
+    session_id = data.get("session_id")
+    new_info = data["new_info"].strip()
+
+    with sessions_lock:
+        session = graph_sessions.get(session_id, {})
+
+    if not session:
+        return jsonify({"error": "Session not found. Analyze a plan first."}), 404
+
+    existing_nodes_compact = json.dumps([
+        {"id": n["id"], "label": n["label"], "type": n["type"]}
+        for n in session.get("nodes", [])
+    ])
+
+    def generate():
+        yield sse_event("stage", {"stage": "updating", "label": "Integrating new information..."})
+
+        # Translate new info if needed
+        translated_new, _, _ = detect_and_translate(new_info)
+
+        is_blocked, block_reason = check_plan_safety(new_info)
+        if not is_blocked and translated_new != new_info:
+            is_blocked, block_reason = check_plan_safety(translated_new)
+        if is_blocked:
+            yield sse_event("blocked", {
+                "title": "Update Blocked — Illegal or Unsafe Activity",
+                "reason": block_reason
+            })
+            return
+
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt_update(
+                session.get("translated_plan", ""),
+                translated_new,
+                existing_nodes_compact
+            )}
+        ]
+        raw = groq_complete(messages)
+        update_data = extract_json_from_text(raw)
+
+        new_nodes = update_data.get("new_nodes", [])
+        new_edges = update_data.get("new_edges", [])
+        merged = update_data.get("merged_nodes", [])
+
+        # Update session
+        with sessions_lock:
+            if session_id in graph_sessions:
+                all_ids = {n["id"] for n in graph_sessions[session_id]["nodes"]}
+                for n in new_nodes:
+                    if n.get("id") not in all_ids:
+                        graph_sessions[session_id]["nodes"].append(n)
+                graph_sessions[session_id]["edges"].extend(new_edges)
+                # Apply merges
+                for m in merged:
+                    for n in graph_sessions[session_id]["nodes"]:
+                        if n["id"] == m.get("existing_id"):
+                            n.update(m.get("updates", {}))
+
+        yield sse_event("update_delta", {
+            "new_nodes": new_nodes,
+            "new_edges": new_edges,
+            "merged_nodes": merged
+        })
+        yield sse_event("stage", {"stage": "done", "label": "Graph updated!"})
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+    )
+
+
+@app.route("/api/graph", methods=["GET"])
+def get_graph():
+    """Return current graph state for a session."""
+    session_id = request.args.get("session_id")
+    with sessions_lock:
+        session = graph_sessions.get(session_id, {})
+    if not session:
+        return jsonify({"nodes": [], "edges": [], "issues": []})
+    return jsonify({
+        "nodes": session.get("nodes", []),
+        "edges": session.get("edges", []),
+        "issues": session.get("issues", [])
+    })
+
+
+# ─────────────────────────────────────────────
+# Entry point
+# ─────────────────────────────────────────────
+if __name__ == "__main__":
+    api_key, model = get_groq_config()
+    port = int(os.getenv("PORT", 5000))
+    key_status = "Configured" if (api_key and api_key != "your_groq_api_key_here") else "Missing / Not set in .env"
+    print("=" * 50)
+    print("  PLANWEAVE — Semantic Plan Analyzer")
+    print(f"  http://localhost:{port}")
+    print(f"  Provider: Groq Cloud")
+    print(f"  Model:    {model}")
+    print(f"  API Key:  {key_status}")
+    print("=" * 50)
+    app.run(host="0.0.0.0", debug=False, port=port, threaded=True)

@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PLANWEAVE — Living Semantic Plan Analyzer</title>
+  <meta name="description" content="Transform any plan into a living, evolving semantic knowledge graph. Powered by Groq AI." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/style.css?v=11" />
+</head>
+<body>
+  <!-- ─── Header ─────────────────────────────────── -->
+  <header class="app-header">
+    <div class="header-logo">
+      <svg class="logo-icon" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <circle cx="16" cy="16" r="4" fill="#4A8FE7"/>
+        <circle cx="6"  cy="8"  r="3" fill="#5CB85C" opacity="0.9"/>
+        <circle cx="26" cy="8"  r="3" fill="#F0A500" opacity="0.9"/>
+        <circle cx="6"  cy="24" r="3" fill="#E05252" opacity="0.9"/>
+        <circle cx="26" cy="24" r="3" fill="#9B59B6" opacity="0.9"/>
+        <line x1="16" y1="12" x2="8"  y2="10" stroke="#4A8FE7" stroke-width="1.5" opacity="0.6"/>
+        <line x1="16" y1="12" x2="24" y2="10" stroke="#4A8FE7" stroke-width="1.5" opacity="0.6"/>
+        <line x1="16" y1="20" x2="8"  y2="22" stroke="#4A8FE7" stroke-width="1.5" opacity="0.6"/>
+        <line x1="16" y1="20" x2="24" y2="22" stroke="#4A8FE7" stroke-width="1.5" opacity="0.6"/>
+      </svg>
+      <span class="logo-text">PLANWEAVE</span>
+    </div>
+  </header>
+
+  <!-- ─── Main Layout ────────────────────────────── -->
+  <main class="app-main">
+
+    <!-- ─── Input Panel ─── -->
+    <section class="input-panel" id="input-panel">
+      <div class="input-panel-inner">
+        <div class="input-header">
+          <h1 class="input-title">Drop your plan here</h1>
+          <p class="input-subtitle">Any language · Any domain · Business, research, study, travel…</p>
+        </div>
+
+        <div class="textarea-wrapper">
+          <textarea
+            id="plan-input"
+            class="plan-textarea"
+            placeholder="Type or paste your plan here…&#10;&#10;E.g. &quot;I want to launch an AI startup. We need a team of 3 engineers, a product manager, and $500k funding. We'll build an NLP product for healthcare compliance...&quot;"
+            spellcheck="false"
+          ></textarea>
+          <div class="textarea-glow"></div>
+        </div>
+
+        <div class="language-badge-row">
+          <span id="lang-badge" class="lang-badge hidden">
+            <span class="lang-badge-dot"></span>
+            <span id="lang-badge-text">Detected: English</span>
+          </span>
+        </div>
+
+        <div class="input-actions">
+          <button id="analyze-btn" class="btn btn-primary btn-lg" onclick="startAnalysis()">
+            <span class="btn-icon">⟁</span>
+            <span class="btn-label">Weave Plan</span>
+          </button>
+          <button id="clear-btn" class="btn btn-ghost" onclick="clearAll()">
+            <span>Clear</span>
+          </button>
+        </div>
+
+        <!-- Reality Check / Feasibility Card -->
+        <div id="feasibility-card" class="feasibility-card hidden">
+          <div class="feas-header">
+            <span id="feas-badge" class="feas-badge">REALISTIC</span>
+            <span id="feas-score" class="feas-score">0 / 100</span>
+          </div>
+          <div id="feas-headline" class="feas-headline"></div>
+          <p id="feas-reason" class="feas-reason"></p>
+          <div id="feas-overbudget" class="feas-overbudget hidden"></div>
+          <div id="feas-requirement" class="feas-requirement hidden"></div>
+          <div id="feas-budget-wrap" class="feas-budget-wrap hidden">
+            <div class="feas-budget-title">Recommended Budget Split:</div>
+            <div id="feas-budget-list" class="feas-budget-list"></div>
+          </div>
+          <div id="feas-loans-wrap" class="feas-loans-wrap hidden">
+            <div class="feas-loans-title">Suggested Loans &amp; Funding:</div>
+            <ul id="feas-loans" class="feas-loans"></ul>
+          </div>
+          <div id="feas-alts-wrap" class="feas-alts-wrap hidden">
+            <div class="feas-alts-title">To make this realistic:</div>
+            <ul id="feas-alts" class="feas-alts"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ─── Graph Canvas ─── -->
+    <section class="graph-panel hidden" id="graph-panel">
+      <!-- Toolbar -->
+      <div class="graph-toolbar">
+        <div class="toolbar-left">
+          <input type="text" id="search-input" class="search-input" placeholder="🔍 Search nodes…" oninput="filterNodes(this.value)" />
+          <div class="filter-pills" id="filter-pills">
+            <button class="filter-pill active" data-type="all" onclick="filterByType('all', this)">All</button>
+            <button class="filter-pill" data-type="goal" onclick="filterByType('goal', this)">Goals</button>
+            <button class="filter-pill" data-type="action" onclick="filterByType('action', this)">Actions</button>
+            <button class="filter-pill" data-type="risk" onclick="filterByType('risk', this)">Risks</button>
+            <button class="filter-pill" data-type="constraint" onclick="filterByType('constraint', this)">Constraints</button>
+            <button class="filter-pill" data-type="stakeholder" onclick="filterByType('stakeholder', this)">Stakeholders</button>
+          </div>
+        </div>
+        <div class="toolbar-right">
+          <button class="toolbar-btn" onclick="replayCinematicGraph()" title="Replay build animation">▶ Replay</button>
+          <button class="toolbar-btn" onclick="resetZoom()" title="Reset zoom">⊙</button>
+          <button class="toolbar-btn" onclick="toggleIssues()" title="Toggle issues" id="issues-toggle-btn">⚠ Issues</button>
+          <button class="toolbar-btn btn-accent" onclick="showAddPanel()" title="Add more info">+ Add Info</button>
+          <button class="toolbar-btn btn-accent" onclick="showQAPanel()" title="Ask a question">? Ask AI</button>
+        </div>
+      </div>
+
+      <!-- Graph SVG -->
+      <div class="graph-canvas-wrapper" id="graph-canvas-wrapper">
+        <!-- 3D Quantum Neural Singularity loader while synthesizing -->
+        <div class="cinematic-loader hidden" id="cinematic-loader">
+          <canvas id="singularity-canvas"></canvas>
+        </div>
+
+        <svg id="graph-svg"></svg>
+        <!-- Legend -->
+        <div class="graph-legend" id="graph-legend">
+          <div class="legend-title">Node Types</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#4A90D9"></span>Goal</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#5CB85C"></span>Action</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#F0A500"></span>Constraint</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#E05252"></span>Risk</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#9B59B6"></span>Stakeholder</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#1ABC9C"></span>Dependency</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#F4D03F"></span>Assumption</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#A0522D"></span>Resource</div>
+          <div class="legend-item"><span class="legend-dot" style="background:#888"></span>Concept</div>
+        </div>
+        <!-- Stats bar -->
+        <div class="graph-stats" id="graph-stats">
+          <span id="stat-nodes">0 nodes</span>
+          <span class="stat-sep">·</span>
+          <span id="stat-edges">0 edges</span>
+          <span class="stat-sep">·</span>
+          <span id="stat-issues">0 issues</span>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ─── Node Inspector Panel ─── -->
+  <aside class="inspector-panel hidden" id="inspector-panel">
+    <div class="inspector-header">
+      <div class="inspector-title-row">
+        <span id="inspector-type-badge" class="type-badge"></span>
+        <h2 id="inspector-label" class="inspector-label"></h2>
+      </div>
+      <button class="inspector-close" onclick="closeInspector()">✕</button>
+    </div>
+    <div class="inspector-body">
+      <div class="inspector-section">
+        <div class="inspector-section-title">Description</div>
+        <p id="inspector-description" class="inspector-text"></p>
+      </div>
+      <div class="inspector-section">
+        <div class="inspector-section-title">Source in Plan</div>
+        <blockquote id="inspector-source" class="inspector-quote"></blockquote>
+      </div>
+      <div class="inspector-section">
+        <div class="inspector-section-title">Importance</div>
+        <div class="importance-bar-track">
+          <div id="inspector-importance-bar" class="importance-bar-fill"></div>
+        </div>
+        <span id="inspector-importance-val" class="importance-val"></span>
+      </div>
+      <div class="inspector-section" id="inspector-connections-section">
+        <div class="inspector-section-title">Connected To</div>
+        <div id="inspector-connections" class="connections-list"></div>
+      </div>
+      <div class="inspector-section" id="inspector-issues-section">
+        <div class="inspector-section-title">Related Issues</div>
+        <div id="inspector-issues" class="issues-list"></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ─── Issues Panel ─── -->
+  <aside class="issues-panel hidden" id="issues-panel">
+    <div class="issues-panel-header">
+      <h3>Plan Issues</h3>
+      <button onclick="closeIssuesPanel()">✕</button>
+    </div>
+    <div id="issues-list-container" class="issues-panel-body"></div>
+  </aside>
+
+  <!-- ─── Add Info Panel ─── -->
+  <aside class="add-panel hidden" id="add-panel">
+    <div class="add-panel-header">
+      <h3>Add Information</h3>
+      <button onclick="closeAddPanel()">✕</button>
+    </div>
+    <div class="add-panel-body">
+      <p class="add-panel-hint">The graph won't restart — new info is merged into the existing structure.</p>
+      <textarea id="add-input" class="add-textarea" placeholder="Add new details, constraints, or context to your plan…"></textarea>
+      <button class="btn btn-primary" onclick="submitUpdate()">
+        <span>Integrate Info</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ─── Q&A Panel ─── -->
+  <aside class="qa-panel hidden" id="qa-panel">
+    <div class="qa-panel-header">
+      <h3>Ask about your plan</h3>
+      <button onclick="closeQAPanel()">✕</button>
+    </div>
+    <div class="qa-quick-questions">
+      <button class="quick-q" onclick="askQuestion('What is missing from this plan?')">What is missing?</button>
+      <button class="quick-q" onclick="askQuestion('What are the main risks in this plan?')">Main risks?</button>
+      <button class="quick-q" onclick="askQuestion('Find all contradictions in this plan.')">Contradictions?</button>
+      <button class="quick-q" onclick="askQuestion('What are the most critical dependencies?')">Critical dependencies?</button>
+      <button class="quick-q" onclick="askQuestion('What are the hidden assumptions?')">Hidden assumptions?</button>
+    </div>
+    <div id="qa-messages" class="qa-messages"></div>
+    <div class="qa-input-row">
+      <input type="text" id="qa-input" class="qa-input" placeholder="Ask anything about your plan…" onkeydown="if(event.key==='Enter') submitQuestion()" />
+      <button class="btn btn-primary btn-sm" onclick="submitQuestion()">Send</button>
+    </div>
+  </aside>
+
+  <!-- ─── Overlay backdrop ─── -->
+  <div class="panel-backdrop hidden" id="panel-backdrop" onclick="closeAllPanels()"></div>
+
+  <!-- ─── D3.js ─── -->
+  <script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
+  <!-- ─── App scripts ─── -->
+  <script src="/static/js/singularity.js?v=3"></script>
+  <script src="/static/js/graph.js?v=8"></script>
+  <script src="/static/js/analyzer.js?v=9"></script>
+  <script src="/static/js/inspector.js?v=3"></script>
+</body>
+</html>

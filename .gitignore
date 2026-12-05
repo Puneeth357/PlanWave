@@ -1,0 +1,18 @@
+# Secrets — NEVER commit your real API keys
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Scratch / local logs
+stream_output.txt
+*.log
+.DS_Store
+Thumbs.db
