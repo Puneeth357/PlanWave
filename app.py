@@ -830,7 +830,7 @@ Return ONLY this JSON (no other text):
       }}
     ],
     "funding_options": [
-      "ONLY include 2-3 specific, realistic loan/funding schemes if the plan's budget is too low or missing (e.g. for India/₹: PM SVANidhi ₹10k–₹50k micro-loan, PMMY Mudra Shishu loan up to ₹50k, Mudra Kishore ₹50k–₹5L, PMEGP; for global/$: SBA Microloan, Kiva 0% microloan, credit union business loan). Return [] if budget is already sufficient or not a money-constrained plan."
+      "ONLY include 3-4 specific, SCALE-MATCHED real-world loan/funding options if the plan's budget is too low or missing. MUST match the actual shortfall size (NEVER suggest ₹50k Shishu/SVANidhi for a multi-lakh or multi-crore project!). Include ticket size + key terms/eligibility. Return [] if budget is already sufficient or not money-constrained."
     ],
     "alternatives": [
       "Practical realistic way to make this plan viable #1",
@@ -854,7 +854,17 @@ Strict Rules:
   - If the budget/timeline/scope is practically impossible (e.g. opening a pan shop/business with ₹1, earning $1M overnight, etc.), set verdict="unrealistic" and score between 0 and 20.
   - If tight/risky but doable with trade-offs, set verdict="challenging" and score 35-69.
   - If well-resourced and practical (including over-budgeted plans), set verdict="feasible" and score 70-100.
-- LOW BUDGET → SUGGEST LOANS: Whenever the stated budget is too low for the goal, ALWAYS populate "funding_options" with 2-3 specific real-world loan options matching the currency/region and scale (e.g., PM SVANidhi, PMMY Mudra Shishu/Kishore/Tarun, PMEGP, microfinance for ₹; SBA Microloan / Kiva / business credit for $), AND include a realistic loan/funding node in "nodes" (e.g., "Mudra / Micro-Loan"). Also populate "budget_breakdown" showing how a realistic minimum budget would be split.
+- LOW BUDGET → SUGGEST SCALE-MATCHED LOANS & FUNDING: Whenever the stated budget is too low for the goal, ALWAYS calculate the real funding gap first and populate "funding_options" with 3-4 specific, REALISTIC options whose loan size actually covers that gap (NEVER suggest ₹10k–₹50k micro-loans when the business needs lakhs or crores!). Use this scale ladder:
+  - India / ₹:
+    * Shortfall < ₹50,000 (street stall/cart): PM SVANidhi (₹10k–₹50k), PMMY Mudra Shishu (up to ₹50k), SHG/Microfinance.
+    * Shortfall ₹50k – ₹20 lakh (shop, café, salon, clinic, small service): PMMY Mudra Kishore (₹50k–₹5L) / Tarun (₹5L–₹10L) / Tarun Plus (up to ₹20L), PMEGP (up to ₹20L service / ₹50L manufacturing with 15–35% govt subsidy), Bank MSME Term Loan + Working Capital.
+    * Shortfall ₹10 lakh – ₹5 crore (restaurant, factory, mid-size retail, startup): CGTMSE Collateral-Free MSME Loan (up to ₹5 crore via banks/SIDBI), Stand-Up India (₹10L–₹1 Cr for SC/ST/women founders), PMEGP (up to ₹50L manufacturing), SIDBI / NBFC Business Term Loan, or Angel Investors / Seed VC (for scalable startups) / Equity Co-Founder.
+    * Shortfall > ₹5 crore (real estate, hospital, large plant, scale-up): Commercial Bank Project Finance / Consortium Term Loan, Private Equity / Series A+ VC, Joint-Venture (JV) Co-Developer Partner, NBFC Structured Debt.
+  - Global / $:
+    * < $50k: SBA Microloan, Kiva 0% microloan, business credit union loan.
+    * $50k – $5M: SBA 7(a) / SBA 504 Loan, Bank Term Loan / Equipment Financing, Angel / Seed VC.
+    * > $5M: Venture Capital (Series A+), Commercial Project Finance, Private Equity / JV Partner.
+  Include a scale-matched funding node in "nodes" (e.g., "CGTMSE / MSME Loan" or "Seed Investor / Bank Loan") and populate "budget_breakdown" for the realistic minimum budget.
 - TOO MUCH MONEY / OVER-BUDGETED → TELL THEM NO NEED + SPLIT BUDGET: Whenever the user's stated budget is far larger than realistically required (e.g., ₹10 lakh for a small paan shop, $500k for a basic lemonade stand), set "overbudget_notice" explicitly telling them there is NO NEED to spend that much and stating what is actually needed. In "budget_breakdown", split ONLY the realistic needed budget across categories AND include a final item for "Unspent Surplus / Savings Reserve" (with the remaining amount) so the breakdown sums cleanly to their stated budget! Also include a "Surplus / Overspend Risk" node in the graph.
 - NORMAL BUDGET → SPLIT BUDGET: Whenever any budget/cost is mentioned in the plan, ALWAYS populate "budget_breakdown" with 4-6 realistic line items (category, amount in user's currency, percent summing to ~100). Return [] only if the plan has nothing to do with money/budget.
 - Understand colloquial & regional terms accurately (e.g., "pan shop" = Indian betel-leaf/paan kiosk, NOT cookware).
