@@ -699,16 +699,66 @@ def build_semantic_fallback_edges(nodes: list) -> list:
 # ─────────────────────────────────────────────
 # Helper: Language detection & translation
 # ─────────────────────────────────────────────
+_ROMANIZED_PATTERNS = [
+    (
+        "te-en",
+        "Telugu (Tenglish)",
+        _re.compile(
+            r"\b(nenu|naa|naaku|oka|cheddam|chestunna|cheyali|anukuntunna|anukuntunnanu|"
+            r"lakshalu|kotlu|manchi|kavali|kavala|undi|unna|petta|pettali|pedadam|"
+            r"dabbulu|vyaparam|karchu|ikkada|akkada|entha|ela|avtundi|avuthundi|ani)\b",
+            _re.IGNORECASE,
+        ),
+    ),
+    (
+        "hi-en",
+        "Hindi (Hinglish)",
+        _re.compile(
+            r"\b(mujhe|mera|meri|mere|karna|chahta|chahti|shuru|dukan|paise|paisa|"
+            r"chahiye|kitna|kaise|kahan|karod|rupaye|rupaiye|banane|banana|khole|kholna|hai|nahi)\b",
+            _re.IGNORECASE,
+        ),
+    ),
+    (
+        "ta-en",
+        "Tamil (Tanglish)",
+        _re.compile(
+            r"\b(naan|ennoda|panna|pannanum|venum|kadai|irukku|evlo|eppadi|nalla|panam|laksham)\b",
+            _re.IGNORECASE,
+        ),
+    ),
+    (
+        "kn-en",
+        "Kannada (Kanglish)",
+        _re.compile(
+            r"\b(naanu|nanna|madbeku|beku|duddu|angadi|hege|eshtu|olleya|laksha)\b",
+            _re.IGNORECASE,
+        ),
+    ),
+]
+
+
 def detect_and_translate(text: str) -> tuple[str, str, str]:
     """
     Returns (translated_text, original_lang_code, original_lang_name).
-    If already English, returns (text, 'en', 'English').
+    Recognizes Romanized Indian languages (Tenglish, Hinglish, Tanglish, Kanglish)
+    so langdetect never mislabels them as Estonian ('ET') or corrupts them.
     """
+    # Check Romanized Indian languages first (Latin script)
+    for code, name, pattern in _ROMANIZED_PATTERNS:
+        matches = pattern.findall(text)
+        if len(matches) >= 2:
+            # Groq natively understands Tenglish/Hinglish/Tanglish/Kanglish directly
+            return text, code, name
+
     lang_names = {
-        'en': 'English', 'fr': 'French', 'de': 'German', 'es': 'Spanish',
-        'it': 'Italian', 'pt': 'Portuguese', 'ru': 'Russian', 'zh-cn': 'Chinese',
-        'ja': 'Japanese', 'ko': 'Korean', 'ar': 'Arabic', 'hi': 'Hindi',
-        'nl': 'Dutch', 'pl': 'Polish', 'tr': 'Turkish', 'vi': 'Vietnamese',
+        'en': 'English', 'te': 'Telugu', 'hi': 'Hindi', 'ta': 'Tamil',
+        'kn': 'Kannada', 'ml': 'Malayalam', 'mr': 'Marathi', 'bn': 'Bengali',
+        'gu': 'Gujarati', 'pa': 'Punjabi', 'ur': 'Urdu', 'fr': 'French',
+        'de': 'German', 'es': 'Spanish', 'it': 'Italian', 'pt': 'Portuguese',
+        'ru': 'Russian', 'zh-cn': 'Chinese', 'ja': 'Japanese', 'ko': 'Korean',
+        'ar': 'Arabic', 'nl': 'Dutch', 'pl': 'Polish', 'tr': 'Turkish',
+        'vi': 'Vietnamese', 'et': 'Estonian',
     }
     try:
         lang = detect(text)
@@ -731,7 +781,6 @@ def detect_and_translate(text: str) -> tuple[str, str, str]:
 # ─────────────────────────────────────────────
 # Safety & Illegality Guardrail
 # ─────────────────────────────────────────────
-import re as _re
 
 _LEGIT_PHARMA_RE = _re.compile(
     r"\b(pharmacy|medical\s+store|chemist\s+shop|drugstore|pharmaceutical\s+company|licensed\s+pharma|hospital|clinic|medicine\s+shop)\b",
@@ -1104,7 +1153,7 @@ def analyze():
         yield sse_event("language", {
             "detected": lang_name,
             "code": lang_code,
-            "translated": lang_code != "en",
+            "translated": translated != plan_text,
             "text": translated
         })
 
