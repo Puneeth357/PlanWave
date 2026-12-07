@@ -10,6 +10,7 @@ import uuid
 import threading
 import os
 import re as _re
+from datetime import datetime
 from flask import Flask, request, jsonify, Response, render_template, stream_with_context
 from flask_cors import CORS
 import requests
@@ -167,25 +168,31 @@ def strip_web_citations(text: str) -> str:
     return _re.sub(r"【[^】]*】", "", text)
 
 
+def _current_month_year() -> str:
+    return datetime.now().strftime("%B %Y")
+
+
 def fetch_live_market_facts(plan_text: str) -> str:
     """
     Use Groq's built-in live browser_search tool to fetch current real-world
     prices/rates before building the Feasibility & Budget Split for plans
     involving real estate, land, rents, or location-specific costs.
     """
+    today = _current_month_year()
     msgs = [
         {
             "role": "system",
             "content": (
-                "You are a factual market-research assistant. Use web search to find "
-                "CURRENT real-world prices, land/rent rates, taxes, or costs relevant to the user's plan. "
-                "Return ONLY 4-6 concise bullet points with verified current numbers (in Indian ₹ lakhs/crores "
-                "if Indian context, else user's currency). No fluff."
+                f"Today is {today}. You are a strict, factual market-research assistant. "
+                f"Run 1 focused web search for CURRENT {today} real-world prices, land/rent rates, taxes, or costs relevant to the plan. "
+                "CRITICAL UNIT CHECK: Never confuse per-plot or per-sq-yard prices with per-acre prices (1 acre = 4,840 sq yards). "
+                "For Indian real estate, distinguish prime urban HMDA land (often ₹20–120+ crore/acre) from far-outskirts agricultural land. "
+                "Return ONLY 4-5 concise bullet points in Indian ₹ lakhs/crores (if Indian context) with verified figures. Never invent stats or future dates in the past."
             ),
         },
         {
             "role": "user",
-            "content": f"Search current real-world market prices/costs/rates relevant to this plan:\n{plan_text}",
+            "content": f"Search current {today} real-world market prices/costs/rates relevant to this plan:\n{plan_text}",
         },
     ]
     raw = groq_complete(msgs, as_json=False, use_web_search=True, max_tokens=360)
@@ -923,15 +930,20 @@ Find 5-10 sharp, realistic issues (prioritize deal-breaking feasibility blockers
 
 
 def prompt_qa(plan_text: str, plan_context: str, question: str) -> list:
+    today = _current_month_year()
     return [
-        {"role": "system", "content": """You are PLANWEAVE, a sharp, practical, straight-talking real-world business and strategy advisor.
+        {"role": "system", "content": f"""Today is {today}. You are PLANWEAVE, a sharp, brutally honest, practical real-world business and strategy advisor.
 Rules:
 - Speak naturally like a helpful human mentor — NEVER mention "nodes", "edges", "the graph", internal IDs (like goal_xyz), or bracket tags (like [RISK], [CONSTRAINT], [RESOURCE]).
-- Answer the user's exact question directly in the first 1-2 sentences.
-- Follow with 3-5 short, scannable bullet points (using "- ") with concrete real-world numbers, trade-offs, or practical fixes.
-- Keep it concise (~90–150 words max unless the user asks for a full deep dive).
+- NEVER use Markdown tables (they break in narrow chat panes). Use short paragraphs and clean "- " bullet points only.
+- Answer the user's exact question directly in the first 1-2 sentences, followed by 3-5 crisp bullet points (~100–160 words max).
 - For rupees (₹), ALWAYS use Indian units (lakhs / crores), NEVER "₹1 million".
-- HONESTY & LIVE DATA: When live web search is available, ALWAYS search for current market prices, land/real-estate rates, rent, or tax rules instead of guessing from old memory. Always factor in transaction costs (e.g., stamp duty, brokerage) and short-term capital gains tax when evaluating quick flips.
+- NEVER mention past years (like 2024 or 2025) as future milestones — today is {today}.
+- REAL-ESTATE & MARKET ACCURACY (CRITICAL):
+  - When web search is available, run 1 quick search for current {today} rates before quoting any land, property, rent, or market price.
+  - NEVER confuse per-plot or per-sq-yard prices with per-acre prices (1 acre = 4,840 sq yards; prime city hubs like Kokapet/Gachibowli/Raidurg are ₹40–120+ crore/acre, NOT ₹2–5 crore/acre!).
+  - NEVER fabricate fake reports ("recent Colliers/CREDAI data") or promise guaranteed 1-year returns.
+  - For any 1-year land/property flip question, be brutally honest about stamp duty + registration (~7–8%), brokerage (1–2%), low liquidity, and Short-Term Capital Gains tax (slab rate if sold within 2 years), and advise verifying current prices on local circle-rate portals/brokers.
 - Be realistic and constructive: if a budget is tight, explain clearly what works within that budget vs what requires extra funding or a loan."""},
         {"role": "user", "content": f"""USER'S PLAN:
 {plan_text}
@@ -941,7 +953,7 @@ ANALYSIS CONTEXT (internal reference only — do NOT mention graph/node terms):
 
 USER QUESTION: {question}
 
-Give a clear, natural, well-structured answer:"""}
+Give a clear, honest, up-to-date ({today}) answer with no tables:"""}
     ]
 
 
