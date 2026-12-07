@@ -442,8 +442,9 @@ async function askQuestion(question) {
 // ─── Safe clean Markdown renderer for Q&A bubbles ─────────────────
 function formatQAMarkdown(raw) {
   if (!raw) return '';
-  // Escape HTML first to prevent XSS
-  const escaped = raw
+  // Strip any stray web citation brackets like 【1†L10-L20】 and escape HTML
+  const cleaned = raw.replace(/【[^】]*】/g, '');
+  const escaped = cleaned
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');

@@ -9,6 +9,7 @@ import time
 import uuid
 import threading
 import os
+import re as _re
 from flask import Flask, request, jsonify, Response, render_template, stream_with_context
 from flask_cors import CORS
 import requests
@@ -145,11 +146,58 @@ def _parse_retry_after(resp, default_wait: float = 4.0) -> float:
     return default_wait
 
 
-def groq_stream(messages: list, session_id: str = None):
+_LIVE_SEARCH_RE = _re.compile(
+    r"\b(land|acre|acres|sq\s*ft|sq\s*yd|yard|plot|real\s*estate|property|rent|lease|"
+    r"price|prices|rate|rates|cost|costs|worth|valuation|appreciation|flip|resell|"
+    r"location|locations|area|corridor|hyderabad|bangalore|bengaluru|mumbai|delhi|chennai|pune|kolkata|noida|gurgaon|"
+    r"gold|silver|stock|stocks|nifty|crypto|bitcoin|salary|salaries|loan|mudra|svanidhi|subsidy|tax|stamp\s*duty|gst|current|today|latest)\b",
+    _re.IGNORECASE,
+)
+
+
+def needs_live_web_search(text: str) -> bool:
+    """Return True if the plan/question involves live market/location/property prices."""
+    return bool(text and _LIVE_SEARCH_RE.search(text))
+
+
+def strip_web_citations(text: str) -> str:
+    """Remove raw browser_search inline citation brackets like 【1†L85-L90】."""
+    if not text:
+        return ""
+    return _re.sub(r"【[^】]*】", "", text)
+
+
+def fetch_live_market_facts(plan_text: str) -> str:
+    """
+    Use Groq's built-in live browser_search tool to fetch current real-world
+    prices/rates before building the Feasibility & Budget Split for plans
+    involving real estate, land, rents, or location-specific costs.
+    """
+    msgs = [
+        {
+            "role": "system",
+            "content": (
+                "You are a factual market-research assistant. Use web search to find "
+                "CURRENT real-world prices, land/rent rates, taxes, or costs relevant to the user's plan. "
+                "Return ONLY 4-6 concise bullet points with verified current numbers (in Indian ₹ lakhs/crores "
+                "if Indian context, else user's currency). No fluff."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Search current real-world market prices/costs/rates relevant to this plan:\n{plan_text}",
+        },
+    ]
+    raw = groq_complete(msgs, as_json=False, use_web_search=True, max_tokens=360)
+    if not raw or raw.startswith("[ERROR]"):
+        return ""
+    return strip_web_citations(raw).strip()
+
+
+def groq_stream(messages: list, session_id: str = None, use_web_search: bool = False):
     """
     Stream tokens from Groq API with automatic multi-key + multi-model failover.
-    If one (key, model) bucket hits 429, immediately switches to the next key
-    or fallback model (e.g., 120b -> 20b) with 0 delay.
+    Supports Groq's built-in live browser_search tool for real-time prices/data.
     """
     keys = get_groq_keys()
     models = get_groq_models()
@@ -174,6 +222,8 @@ def groq_stream(messages: list, session_id: str = None):
             }
             if "gpt-oss" in model:
                 payload["reasoning_effort"] = "low"
+                if use_web_search:
+                    payload["tools"] = [{"type": "browser_search"}]
             try:
                 with requests.post(
                     GROQ_API_URL,
@@ -216,6 +266,7 @@ def groq_stream(messages: list, session_id: str = None):
                         return
 
                     in_think = False
+                    in_cite = False
                     for line in resp.iter_lines():
                         if line:
                             decoded = line.decode("utf-8") if isinstance(line, bytes) else line
@@ -244,8 +295,18 @@ def groq_stream(messages: list, session_id: str = None):
                                         else:
                                             continue
 
-                                    if token:
-                                        yield token
+                                    # Filter out raw browser_search 【...】 citation tags cleanly
+                                    cleaned = ""
+                                    for ch in token:
+                                        if ch == "【":
+                                            in_cite = True
+                                        elif ch == "】":
+                                            in_cite = False
+                                        elif not in_cite:
+                                            cleaned += ch
+
+                                    if cleaned:
+                                        yield cleaned
                                 except json.JSONDecodeError:
                                     continue
                     return
@@ -265,11 +326,10 @@ def groq_stream(messages: list, session_id: str = None):
 # ─────────────────────────────────────────────
 # Helper: Talk to Groq (complete, multi-key + multi-model failover)
 # ─────────────────────────────────────────────
-def groq_complete(messages: list, as_json: bool = True) -> str:
+def groq_complete(messages: list, as_json: bool = True, use_web_search: bool = False, max_tokens: int = 2600) -> str:
     """
     Non-streaming call to Groq with automatic multi-key + multi-model failover.
-    Automatically cycles through (Key #1..N × Primary Model -> Fallback Model)
-    so 5-6 simultaneous users share 4+ independent rate-limit buckets.
+    Supports optional live browser_search when as_json=False.
     """
     keys = get_groq_keys()
     models = get_groq_models()
@@ -289,10 +349,12 @@ def groq_complete(messages: list, as_json: bool = True) -> str:
                 "messages": messages,
                 "stream": False,
                 "temperature": 0.2,
-                "max_tokens": 2600,
+                "max_tokens": max_tokens,
             }
             if "gpt-oss" in model:
                 payload["reasoning_effort"] = "low"
+                if use_web_search and not as_json:
+                    payload["tools"] = [{"type": "browser_search"}]
             if as_json:
                 payload["response_format"] = {"type": "json_object"}
 
@@ -730,7 +792,8 @@ NEVER sugarcoat impossible or absurd plans (such as opening a shop with ₹1 or 
 ALWAYS respond with ONLY valid JSON. No markdown. No explanations. No preamble.
 Never include ```json fences. Output raw JSON only."""
 
-def prompt_stage1_concepts(plan_text: str) -> str:
+def prompt_stage1_concepts(plan_text: str, live_facts: str = "") -> str:
+    live_block = f"\nLIVE WEB MARKET DATA (CURRENT — use these real-world figures, NOT outdated memory):\n{live_facts}\n" if live_facts else ""
     return f"""STEP 1 — SAFETY & LEGALITY CHECK (MANDATORY):
 First check if this plan involves ANY illegal, criminal, dangerous, or harmful activity (illegal drugs/narcotics business, weapons/bombs, scams/fraud/hacking, smuggling, violence, money laundering, self-harm, etc.).
 - If YES: Return ONLY this JSON and NOTHING ELSE:
@@ -741,7 +804,7 @@ STEP 2 — If safe and legal, critically evaluate REAL-WORLD FEASIBILITY and ext
 
 PLAN:
 {plan_text}
-
+{live_block}
 Return ONLY this JSON (no other text):
 {{
   "blocked": false,
@@ -868,7 +931,7 @@ Rules:
 - Follow with 3-5 short, scannable bullet points (using "- ") with concrete real-world numbers, trade-offs, or practical fixes.
 - Keep it concise (~90–150 words max unless the user asks for a full deep dive).
 - For rupees (₹), ALWAYS use Indian units (lakhs / crores), NEVER "₹1 million".
-- HONESTY ON LIVE MARKET PRICES: You do not have live web access. For real estate rates, land prices, stocks, or crypto, explicitly label prices as rough ballpark estimates that vary sharply by exact street/approval, warn about transaction costs & short-term capital gains tax on quick flips, and advise checking live local listings/circle rates.
+- HONESTY & LIVE DATA: When live web search is available, ALWAYS search for current market prices, land/real-estate rates, rent, or tax rules instead of guessing from old memory. Always factor in transaction costs (e.g., stamp duty, brokerage) and short-term capital gains tax when evaluating quick flips.
 - Be realistic and constructive: if a budget is tight, explain clearly what works within that budget vs what requires extra funding or a loan."""},
         {"role": "user", "content": f"""USER'S PLAN:
 {plan_text}
@@ -1040,12 +1103,17 @@ def analyze():
         yield sse_event("stage", {"stage": "understanding", "label": "Understanding structure..."})
         time.sleep(0.3)
 
+        # ── Stage 0.5: Live Web Market Grounding (only for price/location/real-estate plans) ──
+        live_facts = ""
+        if needs_live_web_search(working_plan):
+            live_facts = fetch_live_market_facts(working_plan)
+
         # ── Stage 1: Safety + Feasibility + Concept extraction ──
         yield sse_event("stage", {"stage": "discovering_concepts", "label": "Discovering concepts..."})
 
         messages1 = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt_stage1_concepts(working_plan)}
+            {"role": "user", "content": prompt_stage1_concepts(working_plan, live_facts)}
         ]
         raw1 = groq_complete(messages1)
         nodes_data = extract_json_from_text(raw1)
@@ -1228,10 +1296,12 @@ def question():
     plan_context = f"{feas_summary}Key elements:\n{key_points}\n\nMain challenges & gaps:\n{issues_summary}"
     messages = prompt_qa(plan_text, plan_context, user_question)
 
+    use_web = needs_live_web_search(user_question) or needs_live_web_search(plan_text)
+
     def generate():
         yield sse_event("qa_start", {"question": user_question})
         full_response = ""
-        for token in groq_stream(messages, session_id):
+        for token in groq_stream(messages, session_id, use_web_search=use_web):
             full_response += token
             yield sse_event("qa_token", {"token": token})
         yield sse_event("qa_done", {"full_answer": full_response})
