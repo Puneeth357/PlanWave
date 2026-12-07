@@ -344,7 +344,7 @@ function renderFeasibilityCard(data) {
     loansList.innerHTML = '';
     const loans = Array.isArray(data.funding_options) ? data.funding_options.filter(Boolean) : [];
     if (loans.length) {
-      loans.slice(0, 4).forEach(item => {
+      loans.forEach(item => {
         const li = document.createElement('li');
         li.textContent = item;
         loansList.appendChild(li);

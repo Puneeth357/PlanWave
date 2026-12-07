@@ -830,7 +830,7 @@ Return ONLY this JSON (no other text):
       }}
     ],
     "funding_options": [
-      "ONLY include 3-4 specific, SCALE-MATCHED real-world loan/funding options if the plan's budget is too low or missing. MUST match the actual shortfall size (NEVER suggest ₹50k Shishu/SVANidhi for a multi-lakh or multi-crore project!). Include ticket size + key terms/eligibility. Return [] if budget is already sufficient or not money-constrained."
+      "ONLY if the plan's budget is below the realistic requirement: list ALL concrete loan/funding layers needed to FULLY COVER 100% of the funding shortfall (include exact recommended amount from each loan/source + scheme name + brief terms, and end with a summary line showing total funding covered >= shortfall). Return [] if budget is already sufficient or not money-constrained."
     ],
     "alternatives": [
       "Practical realistic way to make this plan viable #1",
@@ -854,7 +854,7 @@ Strict Rules:
   - If the budget/timeline/scope is practically impossible (e.g. opening a pan shop/business with ₹1, earning $1M overnight, etc.), set verdict="unrealistic" and score between 0 and 20.
   - If tight/risky but doable with trade-offs, set verdict="challenging" and score 35-69.
   - If well-resourced and practical (including over-budgeted plans), set verdict="feasible" and score 70-100.
-- LOW BUDGET → SUGGEST SCALE-MATCHED LOANS & FUNDING: Whenever the stated budget is too low for the goal, ALWAYS calculate the real funding gap first and populate "funding_options" with 3-4 specific, REALISTIC options whose loan size actually covers that gap (NEVER suggest ₹10k–₹50k micro-loans when the business needs lakhs or crores!). Use this scale ladder:
+- LOW BUDGET → BUILD A COMPLETE FUNDING STACK THAT COVERS 100% OF THE SHORTFALL: Whenever the stated budget is too low for the goal, FIRST calculate the exact funding gap (Realistic Minimum Budget minus User's Budget). Then populate "funding_options" with ALL necessary scale-matched loans/funding sources stacked together UNTIL their combined amounts FULLY COVER 100% of that shortfall! Give an explicit amount for each loan/source and finish with a final line like "Total Covered: ₹X (fully bridges the ₹Y gap)". NEVER stop short of covering the budget, and NEVER suggest tiny ₹10k–₹50k micro-loans for multi-lakh or crore+ projects! Use this scale ladder:
   - India / ₹:
     * Shortfall < ₹50,000 (street stall/cart): PM SVANidhi (₹10k–₹50k), PMMY Mudra Shishu (up to ₹50k), SHG/Microfinance.
     * Shortfall ₹50k – ₹20 lakh (shop, café, salon, clinic, small service): PMMY Mudra Kishore (₹50k–₹5L) / Tarun (₹5L–₹10L) / Tarun Plus (up to ₹20L), PMEGP (up to ₹20L service / ₹50L manufacturing with 15–35% govt subsidy), Bank MSME Term Loan + Working Capital.
