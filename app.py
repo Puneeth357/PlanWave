@@ -63,35 +63,59 @@ def get_groq_keys() -> list[str]:
     return keys
 
 
-def get_groq_config():
-    """Dynamically get latest API keys list and model."""
-    keys = get_groq_keys()
-    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
-    return keys, model
-
-
-def _ordered_keys(keys: list[str]) -> list[tuple[int, str]]:
+def get_groq_models() -> list[str]:
     """
-    Order keys so ready (non-cooling-down) keys are tried first,
-    followed by cooling-down keys sorted by soonest recovery time.
+    Return ordered list of Groq models for automatic capacity failover:
+    Primary model (GROQ_MODEL, default openai/gpt-oss-120b) followed by
+    fallback model (GROQ_FALLBACK_MODEL, default openai/gpt-oss-20b),
+    which has its own independent 8,000 TPM + 1,000 req/day bucket per key.
+    """
+    primary = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+    fallback = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b").strip()
+    models = [primary]
+    if fallback and fallback != primary:
+        models.append(fallback)
+    return models
+
+
+def get_groq_config():
+    """Dynamically get latest API keys list and primary model."""
+    keys = get_groq_keys()
+    models = get_groq_models()
+    return keys, models[0]
+
+
+def _ordered_key_model_pairs(keys: list[str], models: list[str]) -> list[tuple[int, str, str]]:
+    """
+    Build priority-ordered (key_num, api_key, model) pairs:
+    Tries all ready keys on the primary model first, then all ready keys on
+    the fallback model, and finally cooling-down pairs sorted by soonest recovery.
     """
     now = time.time()
     ready = []
     cooling = []
     with _key_lock:
-        for idx, k in enumerate(keys, start=1):
-            until = _key_cooldowns.get(k, 0.0)
-            if until <= now:
-                ready.append((idx, k))
-            else:
-                cooling.append((until, idx, k))
+        for model in models:
+            for idx, k in enumerate(keys, start=1):
+                until = _key_cooldowns.get((k, model), 0.0)
+                if until <= now:
+                    ready.append((idx, k, model))
+                else:
+                    cooling.append((until, idx, k, model))
     cooling.sort(key=lambda item: item[0])
-    return ready + [(idx, k) for _, idx, k in cooling]
+    return ready + [(idx, k, model) for _, idx, k, model in cooling]
 
 
-def _mark_key_cooldown(api_key: str, seconds: float):
+def _mark_pair_cooldown(api_key: str, model: str, seconds: float):
     with _key_lock:
-        _key_cooldowns[api_key] = time.time() + max(1.0, seconds)
+        _key_cooldowns[(api_key, model)] = time.time() + max(1.0, seconds)
+
+
+def _mark_key_all_models_cooldown(api_key: str, models: list[str], seconds: float):
+    until = time.time() + max(1.0, seconds)
+    with _key_lock:
+        for m in models:
+            _key_cooldowns[(api_key, m)] = until
 
 
 # ─────────────────────────────────────────────
@@ -123,31 +147,33 @@ def _parse_retry_after(resp, default_wait: float = 4.0) -> float:
 
 def groq_stream(messages: list, session_id: str = None):
     """
-    Stream tokens from Groq API with automatic multi-key failover.
-    If one key hits a rate/quota limit (429) or auth error (401/403),
-    immediately switches to the next configured key in .env.
+    Stream tokens from Groq API with automatic multi-key + multi-model failover.
+    If one (key, model) bucket hits 429, immediately switches to the next key
+    or fallback model (e.g., 120b -> 20b) with 0 delay.
     """
-    keys, model = get_groq_config()
+    keys = get_groq_keys()
+    models = get_groq_models()
     if not keys:
         yield "[ERROR] GROQ_API_KEY is not configured. Please paste your key in the .env file."
         return
 
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": True,
-        "temperature": 0.2,
-        "max_tokens": 1024,
-    }
-
     last_error = "Groq request failed."
     for round_idx in range(2):
         shortest_wait = None
-        for key_num, api_key in _ordered_keys(keys):
+        for key_num, api_key, model in _ordered_key_model_pairs(keys, models):
             headers = {
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json"
             }
+            payload = {
+                "model": model,
+                "messages": messages,
+                "stream": True,
+                "temperature": 0.2,
+                "max_tokens": 1024,
+            }
+            if "gpt-oss" in model:
+                payload["reasoning_effort"] = "low"
             try:
                 with requests.post(
                     GROQ_API_URL,
@@ -158,7 +184,7 @@ def groq_stream(messages: list, session_id: str = None):
                 ) as resp:
                     if resp.status_code == 429:
                         wait_sec = _parse_retry_after(resp, default_wait=15.0)
-                        _mark_key_cooldown(api_key, max(wait_sec, 30.0))
+                        _mark_pair_cooldown(api_key, model, max(wait_sec, 30.0))
                         shortest_wait = wait_sec if shortest_wait is None else min(shortest_wait, wait_sec)
                         err_text = resp.text
                         try:
@@ -166,13 +192,18 @@ def groq_stream(messages: list, session_id: str = None):
                         except Exception:
                             pass
                         last_error = f"Groq API returned 429: {err_text}"
-                        print(f"[GROQ] Key #{key_num} hit 429 limit — failing over to next key...")
+                        print(f"[GROQ] Key #{key_num} ({model}) hit 429 — failing over...")
                         continue
 
                     if resp.status_code in (401, 402, 403):
-                        _mark_key_cooldown(api_key, 300.0)
+                        _mark_key_all_models_cooldown(api_key, models, 300.0)
                         last_error = f"Groq API Key #{key_num} rejected (HTTP {resp.status_code})"
                         print(f"[GROQ] Key #{key_num} auth/quota error ({resp.status_code}) — trying next key...")
+                        continue
+
+                    if resp.status_code == 404:
+                        _mark_pair_cooldown(api_key, model, 600.0)
+                        last_error = f"Model {model} unavailable on Key #{key_num}"
                         continue
 
                     if resp.status_code != 200:
@@ -222,7 +253,7 @@ def groq_stream(messages: list, session_id: str = None):
                 last_error = f"Groq unreachable: {str(e)}"
                 continue
 
-        # All keys were rate-limited in this round — pause briefly before 1 retry round
+        # All (key, model) buckets were rate-limited — wait briefly before 1 retry round
         if round_idx == 0 and shortest_wait is not None:
             time.sleep(min(shortest_wait, 15.0))
         else:
@@ -232,35 +263,39 @@ def groq_stream(messages: list, session_id: str = None):
 
 
 # ─────────────────────────────────────────────
-# Helper: Talk to Groq (complete, multi-key failover)
+# Helper: Talk to Groq (complete, multi-key + multi-model failover)
 # ─────────────────────────────────────────────
 def groq_complete(messages: list, as_json: bool = True) -> str:
     """
-    Non-streaming call to Groq with automatic multi-key failover.
-    If one key hits 429 / quota / auth error, immediately switches to the next key.
+    Non-streaming call to Groq with automatic multi-key + multi-model failover.
+    Automatically cycles through (Key #1..N × Primary Model -> Fallback Model)
+    so 5-6 simultaneous users share 4+ independent rate-limit buckets.
     """
-    keys, model = get_groq_config()
+    keys = get_groq_keys()
+    models = get_groq_models()
     if not keys:
         return "[ERROR] GROQ_API_KEY is not configured. Please paste your key in the .env file."
 
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": False,
-        "temperature": 0.2,
-        "max_tokens": 2600,
-    }
-    if as_json:
-        payload["response_format"] = {"type": "json_object"}
-
-    last_error = "Groq rate limit exceeded across all configured keys."
+    last_error = "Groq rate limit exceeded across all configured keys and models."
     for round_idx in range(2):
         shortest_wait = None
-        for key_num, api_key in _ordered_keys(keys):
+        for key_num, api_key, model in _ordered_key_model_pairs(keys, models):
             headers = {
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json"
             }
+            payload = {
+                "model": model,
+                "messages": messages,
+                "stream": False,
+                "temperature": 0.2,
+                "max_tokens": 2600,
+            }
+            if "gpt-oss" in model:
+                payload["reasoning_effort"] = "low"
+            if as_json:
+                payload["response_format"] = {"type": "json_object"}
+
             try:
                 resp = requests.post(
                     GROQ_API_URL,
@@ -270,7 +305,7 @@ def groq_complete(messages: list, as_json: bool = True) -> str:
                 )
                 if resp.status_code == 429:
                     wait_sec = _parse_retry_after(resp, default_wait=15.0)
-                    _mark_key_cooldown(api_key, max(wait_sec, 30.0))
+                    _mark_pair_cooldown(api_key, model, max(wait_sec, 30.0))
                     shortest_wait = wait_sec if shortest_wait is None else min(shortest_wait, wait_sec)
                     err_text = resp.text
                     try:
@@ -278,13 +313,18 @@ def groq_complete(messages: list, as_json: bool = True) -> str:
                     except Exception:
                         pass
                     last_error = f"Groq API returned 429: {err_text}"
-                    print(f"[GROQ] Key #{key_num} hit 429 limit — failing over to next key...")
+                    print(f"[GROQ] Key #{key_num} ({model}) hit 429 — failing over...")
                     continue
 
                 if resp.status_code in (401, 402, 403):
-                    _mark_key_cooldown(api_key, 300.0)
+                    _mark_key_all_models_cooldown(api_key, models, 300.0)
                     last_error = f"Groq API Key #{key_num} rejected (HTTP {resp.status_code})"
                     print(f"[GROQ] Key #{key_num} auth/quota error ({resp.status_code}) — trying next key...")
+                    continue
+
+                if resp.status_code == 404:
+                    _mark_pair_cooldown(api_key, model, 600.0)
+                    last_error = f"Model {model} unavailable on Key #{key_num}"
                     continue
 
                 if resp.status_code != 200:
@@ -827,6 +867,8 @@ Rules:
 - Answer the user's exact question directly in the first 1-2 sentences.
 - Follow with 3-5 short, scannable bullet points (using "- ") with concrete real-world numbers, trade-offs, or practical fixes.
 - Keep it concise (~90–150 words max unless the user asks for a full deep dive).
+- For rupees (₹), ALWAYS use Indian units (lakhs / crores), NEVER "₹1 million".
+- HONESTY ON LIVE MARKET PRICES: You do not have live web access. For real estate rates, land prices, stocks, or crypto, explicitly label prices as rough ballpark estimates that vary sharply by exact street/approval, warn about transaction costs & short-term capital gains tax on quick flips, and advise checking live local listings/circle rates.
 - Be realistic and constructive: if a budget is tight, explain clearly what works within that budget vs what requires extra funding or a loan."""},
         {"role": "user", "content": f"""USER'S PLAN:
 {plan_text}
