@@ -112,7 +112,7 @@
           <button class="toolbar-btn" onclick="replayCinematicGraph()" title="Replay build animation">▶ Replay</button>
           <button class="toolbar-btn" onclick="resetZoom()" title="Reset zoom">⊙</button>
           <button class="toolbar-btn" onclick="toggleIssues()" title="Toggle issues" id="issues-toggle-btn">⚠ Issues</button>
-          <button class="toolbar-btn btn-accent" onclick="showQAPanel()" title="Ask a question">? Ask AI</button>
+          <button class="toolbar-btn btn-accent" onclick="showQAPanel()" title="Plan insights">✦ Insights</button>
         </div>
       </div>
 
@@ -195,10 +195,10 @@
     <div id="issues-list-container" class="issues-panel-body"></div>
   </aside>
 
-  <!-- ─── Q&A Panel ─── -->
+  <!-- ─── Plan Insights Panel (Preset Questions Only) ─── -->
   <aside class="qa-panel" id="qa-panel">
     <div class="qa-panel-header">
-      <h3>Ask about your plan</h3>
+      <h3>Plan Insights</h3>
       <button onclick="closeQAPanel()">✕</button>
     </div>
     <div class="qa-quick-questions">
@@ -209,10 +209,6 @@
       <button class="quick-q" onclick="askQuestion('What are the hidden assumptions?')">Hidden assumptions?</button>
     </div>
     <div id="qa-messages" class="qa-messages"></div>
-    <div class="qa-input-row">
-      <input type="text" id="qa-input" class="qa-input" placeholder="Ask anything about your plan…" onkeydown="if(event.key==='Enter') submitQuestion()" />
-      <button class="btn btn-primary btn-sm" onclick="submitQuestion()">Send</button>
-    </div>
   </aside>
 
   <!-- ─── Overlay backdrop ─── -->

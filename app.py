@@ -1253,10 +1253,20 @@ def analyze():
     )
 
 
+ALLOWED_INSIGHT_QUESTIONS = {
+    "What is missing from this plan?",
+    "What are the main risks in this plan?",
+    "Find all contradictions in this plan.",
+    "What are the most critical dependencies?",
+    "What are the hidden assumptions?",
+}
+
+
 @app.route("/api/question", methods=["POST"])
 def question():
     """
-    Q&A endpoint. Streams answer as SSE text tokens.
+    Plan Insights endpoint (preset analytical questions only).
+    Streams answer as SSE text tokens.
     """
     data = request.get_json()
     if not data or not data.get("question"):
@@ -1264,6 +1274,9 @@ def question():
 
     session_id = data.get("session_id")
     user_question = data["question"].strip()
+
+    if user_question not in ALLOWED_INSIGHT_QUESTIONS:
+        return jsonify({"error": "Only preset plan insight questions are supported."}), 400
 
     is_blocked, block_reason = check_plan_safety(user_question)
     if is_blocked:
