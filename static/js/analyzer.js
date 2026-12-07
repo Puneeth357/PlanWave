@@ -144,6 +144,7 @@ async function handleAnalysisEvent(event) {
         if (nodeLayer) nodeLayer.selectAll('*').remove();
       }
       renderBlockedCard(payload);
+      setMobileView('plan');
       resetAnalyzeButton();
       APP.isAnalyzing = false;
       updateStats();
@@ -196,12 +197,41 @@ async function handleAnalysisEvent(event) {
 function switchToGraphMode() {
   const inputPanel = document.getElementById('input-panel');
   const graphPanel = document.getElementById('graph-panel');
+  const mobileTabs = document.getElementById('mobile-tabs');
 
   inputPanel.classList.add('graph-mode');
   graphPanel.classList.remove('hidden');
+  if (mobileTabs) mobileTabs.classList.remove('hidden');
+  setMobileView('graph');
 
   // Re-init graph with new dimensions
   initGraph();
+}
+
+// ─── Mobile View Switcher (Plan & Budget <-> Full-Screen Graph) ───
+function setMobileView(view) {
+  const main = document.querySelector('.app-main');
+  const tabPlan = document.getElementById('tab-plan');
+  const tabGraph = document.getElementById('tab-graph');
+  if (!main) return;
+
+  if (view === 'plan') {
+    main.classList.add('mobile-show-plan');
+    main.classList.remove('mobile-show-graph');
+    if (tabPlan) tabPlan.classList.add('active');
+    if (tabGraph) tabGraph.classList.remove('active');
+  } else {
+    main.classList.add('mobile-show-graph');
+    main.classList.remove('mobile-show-plan');
+    if (tabGraph) tabGraph.classList.add('active');
+    if (tabPlan) tabPlan.classList.remove('active');
+    // Re-center graph neatly to phone viewport once visible
+    requestAnimationFrame(() => {
+      if (typeof fitGraphToViewport === 'function' && graphState.nodes.length) {
+        fitGraphToViewport(graphState.nodes, 250);
+      }
+    });
+  }
 }
 
 // ─── Reset to input-only view ─────────────────────────────────────
@@ -222,8 +252,12 @@ function clearAll() {
 
   const inputPanel = document.getElementById('input-panel');
   const graphPanel = document.getElementById('graph-panel');
+  const mobileTabs = document.getElementById('mobile-tabs');
+  const main = document.querySelector('.app-main');
   inputPanel.classList.remove('graph-mode');
   graphPanel.classList.add('hidden');
+  if (mobileTabs) mobileTabs.classList.add('hidden');
+  if (main) main.classList.remove('mobile-show-graph', 'mobile-show-plan');
 
   closeAllPanels();
   clearAnimationTimers();
