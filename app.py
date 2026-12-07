@@ -17,20 +17,82 @@ from deep_translator import GoogleTranslator
 from dotenv import load_dotenv
 
 # ─────────────────────────────────────────────
-# Load Environment & Configuration
+# Load Environment & Configuration (Multi-Key Failover)
 # ─────────────────────────────────────────────
-load_dotenv(override=True)
+if os.path.exists(".env"):
+    load_dotenv(override=True)
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 
+_PLACEHOLDER_PREFIXES = ("your_", "paste_", "replace_", "example_")
+_key_cooldowns = {}
+_key_lock = threading.Lock()
+
+
+def _is_valid_key(val: str) -> bool:
+    if not val:
+        return False
+    low = val.strip().lower()
+    if not low or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES):
+        return False
+    return True
+
+
+def get_groq_keys() -> list[str]:
+    """
+    Dynamically collect all configured Groq API keys in priority order:
+    GROQ_API_KEY (supports single or comma-separated), GROQ_API_KEY_2 .. GROQ_API_KEY_10.
+    Reloads .env if present locally so newly pasted keys work immediately.
+    """
+    if os.path.exists(".env"):
+        load_dotenv(override=True)
+
+    raw_values = [os.getenv("GROQ_API_KEY", "")]
+    for idx in range(2, 11):
+        raw_values.append(os.getenv(f"GROQ_API_KEY_{idx}", ""))
+
+    keys = []
+    seen = set()
+    for raw in raw_values:
+        for part in (raw or "").split(","):
+            k = part.strip()
+            if _is_valid_key(k) and k not in seen:
+                seen.add(k)
+                keys.append(k)
+    return keys
+
+
 def get_groq_config():
-    """Dynamically get latest API key and model (in case .env was edited)."""
-    load_dotenv(override=True)
-    key = os.getenv("GROQ_API_KEY", "").strip()
+    """Dynamically get latest API keys list and model."""
+    keys = get_groq_keys()
     model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
-    return key, model
+    return keys, model
+
+
+def _ordered_keys(keys: list[str]) -> list[tuple[int, str]]:
+    """
+    Order keys so ready (non-cooling-down) keys are tried first,
+    followed by cooling-down keys sorted by soonest recovery time.
+    """
+    now = time.time()
+    ready = []
+    cooling = []
+    with _key_lock:
+        for idx, k in enumerate(keys, start=1):
+            until = _key_cooldowns.get(k, 0.0)
+            if until <= now:
+                ready.append((idx, k))
+            else:
+                cooling.append((until, idx, k))
+    cooling.sort(key=lambda item: item[0])
+    return ready + [(idx, k) for _, idx, k in cooling]
+
+
+def _mark_key_cooldown(api_key: str, seconds: float):
+    with _key_lock:
+        _key_cooldowns[api_key] = time.time() + max(1.0, seconds)
+
 
 # ─────────────────────────────────────────────
 # Flask App
@@ -44,15 +106,16 @@ CORS(app)
 graph_sessions = {}
 sessions_lock = threading.Lock()
 
+
 # ─────────────────────────────────────────────
-# Helper: Talk to Groq (streaming)
+# Helper: Talk to Groq (streaming, multi-key failover)
 # ─────────────────────────────────────────────
-def _parse_retry_after(resp, default_wait: float = 3.0) -> float:
+def _parse_retry_after(resp, default_wait: float = 4.0) -> float:
     """Extract wait duration in seconds from Groq 429 headers/body."""
     retry_after = resp.headers.get("retry-after")
     if retry_after:
         try:
-            return min(max(float(retry_after), 1.0), 25.0)
+            return min(max(float(retry_after), 1.0), 60.0)
         except ValueError:
             pass
     return default_wait
@@ -60,19 +123,15 @@ def _parse_retry_after(resp, default_wait: float = 3.0) -> float:
 
 def groq_stream(messages: list, session_id: str = None):
     """
-    Stream tokens from Groq API and yield them.
-    Filters out <think>...</think> reasoning blocks if any.
-    Automatically retries briefly on HTTP 429 rate limits.
+    Stream tokens from Groq API with automatic multi-key failover.
+    If one key hits a rate/quota limit (429) or auth error (401/403),
+    immediately switches to the next configured key in .env.
     """
-    api_key, model = get_groq_config()
-    if not api_key or api_key == "your_groq_api_key_here":
+    keys, model = get_groq_config()
+    if not keys:
         yield "[ERROR] GROQ_API_KEY is not configured. Please paste your key in the .env file."
         return
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
     payload = {
         "model": model,
         "messages": messages,
@@ -81,85 +140,109 @@ def groq_stream(messages: list, session_id: str = None):
         "max_tokens": 1024,
     }
 
-    for attempt in range(3):
-        try:
-            with requests.post(
-                GROQ_API_URL,
-                headers=headers,
-                json=payload,
-                stream=True,
-                timeout=120
-            ) as resp:
-                if resp.status_code == 429 and attempt < 2:
-                    wait_sec = _parse_retry_after(resp, default_wait=3.0 * (attempt + 1))
-                    time.sleep(wait_sec)
-                    continue
+    last_error = "Groq request failed."
+    for round_idx in range(2):
+        shortest_wait = None
+        for key_num, api_key in _ordered_keys(keys):
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json"
+            }
+            try:
+                with requests.post(
+                    GROQ_API_URL,
+                    headers=headers,
+                    json=payload,
+                    stream=True,
+                    timeout=120
+                ) as resp:
+                    if resp.status_code == 429:
+                        wait_sec = _parse_retry_after(resp, default_wait=15.0)
+                        _mark_key_cooldown(api_key, max(wait_sec, 30.0))
+                        shortest_wait = wait_sec if shortest_wait is None else min(shortest_wait, wait_sec)
+                        err_text = resp.text
+                        try:
+                            err_text = resp.json().get("error", {}).get("message", err_text)
+                        except Exception:
+                            pass
+                        last_error = f"Groq API returned 429: {err_text}"
+                        print(f"[GROQ] Key #{key_num} hit 429 limit — failing over to next key...")
+                        continue
 
-                if resp.status_code != 200:
-                    err_text = resp.text
-                    try:
-                        err_json = resp.json()
-                        err_text = err_json.get("error", {}).get("message", err_text)
-                    except Exception:
-                        pass
-                    yield f"[ERROR] Groq API returned {resp.status_code}: {err_text}"
-                    return
+                    if resp.status_code in (401, 402, 403):
+                        _mark_key_cooldown(api_key, 300.0)
+                        last_error = f"Groq API Key #{key_num} rejected (HTTP {resp.status_code})"
+                        print(f"[GROQ] Key #{key_num} auth/quota error ({resp.status_code}) — trying next key...")
+                        continue
 
-                in_think = False
-                for line in resp.iter_lines():
-                    if line:
-                        decoded = line.decode("utf-8") if isinstance(line, bytes) else line
-                        if decoded.startswith("data: "):
-                            data_str = decoded[6:].strip()
-                            if data_str == "[DONE]":
-                                break
-                            try:
-                                chunk = json.loads(data_str)
-                                delta = chunk.get("choices", [{}])[0].get("delta", {})
-                                token = delta.get("content", "")
-                                if not token:
-                                    continue
+                    if resp.status_code != 200:
+                        err_text = resp.text
+                        try:
+                            err_text = resp.json().get("error", {}).get("message", err_text)
+                        except Exception:
+                            pass
+                        yield f"[ERROR] Groq API returned {resp.status_code}: {err_text}"
+                        return
 
-                                if "<think>" in token:
-                                    in_think = True
-                                    parts = token.split("<think>", 1)
-                                    if parts[0]:
-                                        yield parts[0]
-                                    token = parts[1]
-
-                                if in_think:
-                                    if "</think>" in token:
-                                        in_think = False
-                                        token = token.split("</think>", 1)[1]
-                                    else:
+                    in_think = False
+                    for line in resp.iter_lines():
+                        if line:
+                            decoded = line.decode("utf-8") if isinstance(line, bytes) else line
+                            if decoded.startswith("data: "):
+                                data_str = decoded[6:].strip()
+                                if data_str == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(data_str)
+                                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                                    token = delta.get("content", "")
+                                    if not token:
                                         continue
 
-                                if token:
-                                    yield token
-                            except json.JSONDecodeError:
-                                continue
-                return
-        except requests.exceptions.RequestException as e:
-            yield f"[ERROR] Groq unreachable: {str(e)}"
-            return
+                                    if "<think>" in token:
+                                        in_think = True
+                                        parts = token.split("<think>", 1)
+                                        if parts[0]:
+                                            yield parts[0]
+                                        token = parts[1]
+
+                                    if in_think:
+                                        if "</think>" in token:
+                                            in_think = False
+                                            token = token.split("</think>", 1)[1]
+                                        else:
+                                            continue
+
+                                    if token:
+                                        yield token
+                                except json.JSONDecodeError:
+                                    continue
+                    return
+            except requests.exceptions.RequestException as e:
+                last_error = f"Groq unreachable: {str(e)}"
+                continue
+
+        # All keys were rate-limited in this round — pause briefly before 1 retry round
+        if round_idx == 0 and shortest_wait is not None:
+            time.sleep(min(shortest_wait, 15.0))
+        else:
+            break
+
+    yield f"[ERROR] {last_error}"
 
 
 # ─────────────────────────────────────────────
-# Helper: Talk to Groq (complete)
+# Helper: Talk to Groq (complete, multi-key failover)
 # ─────────────────────────────────────────────
 def groq_complete(messages: list, as_json: bool = True) -> str:
     """
-    Non-streaming call to Groq, returns full response text.
-    Automatically retries briefly on HTTP 429 rate limits.
+    Non-streaming call to Groq with automatic multi-key failover.
+    If one key hits 429 / quota / auth error, immediately switches to the next key.
     """
-    api_key, model = get_groq_config()
-    if not api_key or api_key == "your_groq_api_key_here":
+    keys, model = get_groq_config()
+    if not keys:
         return "[ERROR] GROQ_API_KEY is not configured. Please paste your key in the .env file."
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
     payload = {
         "model": model,
         "messages": messages,
@@ -170,33 +253,60 @@ def groq_complete(messages: list, as_json: bool = True) -> str:
     if as_json:
         payload["response_format"] = {"type": "json_object"}
 
-    for attempt in range(3):
-        try:
-            resp = requests.post(
-                GROQ_API_URL,
-                headers=headers,
-                json=payload,
-                timeout=120
-            )
-            if resp.status_code == 429 and attempt < 2:
-                wait_sec = _parse_retry_after(resp, default_wait=3.0 * (attempt + 1))
-                time.sleep(wait_sec)
+    last_error = "Groq rate limit exceeded across all configured keys."
+    for round_idx in range(2):
+        shortest_wait = None
+        for key_num, api_key in _ordered_keys(keys):
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json"
+            }
+            try:
+                resp = requests.post(
+                    GROQ_API_URL,
+                    headers=headers,
+                    json=payload,
+                    timeout=120
+                )
+                if resp.status_code == 429:
+                    wait_sec = _parse_retry_after(resp, default_wait=15.0)
+                    _mark_key_cooldown(api_key, max(wait_sec, 30.0))
+                    shortest_wait = wait_sec if shortest_wait is None else min(shortest_wait, wait_sec)
+                    err_text = resp.text
+                    try:
+                        err_text = resp.json().get("error", {}).get("message", err_text)
+                    except Exception:
+                        pass
+                    last_error = f"Groq API returned 429: {err_text}"
+                    print(f"[GROQ] Key #{key_num} hit 429 limit — failing over to next key...")
+                    continue
+
+                if resp.status_code in (401, 402, 403):
+                    _mark_key_cooldown(api_key, 300.0)
+                    last_error = f"Groq API Key #{key_num} rejected (HTTP {resp.status_code})"
+                    print(f"[GROQ] Key #{key_num} auth/quota error ({resp.status_code}) — trying next key...")
+                    continue
+
+                if resp.status_code != 200:
+                    err_text = resp.text
+                    try:
+                        err_text = resp.json().get("error", {}).get("message", err_text)
+                    except Exception:
+                        pass
+                    return f"[ERROR] Groq API returned {resp.status_code}: {err_text}"
+
+                data = resp.json()
+                return data.get("choices", [{}])[0].get("message", {}).get("content", "")
+            except Exception as e:
+                last_error = str(e)
                 continue
 
-            if resp.status_code != 200:
-                err_text = resp.text
-                try:
-                    err_json = resp.json()
-                    err_text = err_json.get("error", {}).get("message", err_text)
-                except Exception:
-                    pass
-                return f"[ERROR] Groq API returned {resp.status_code}: {err_text}"
+        if round_idx == 0 and shortest_wait is not None:
+            time.sleep(min(shortest_wait, 15.0))
+        else:
+            break
 
-            data = resp.json()
-            return data.get("choices", [{}])[0].get("message", {}).get("content", "")
-        except Exception as e:
-            return f"[ERROR] {str(e)}"
-    return "[ERROR] Groq rate limit exceeded after retries."
+    return f"[ERROR] {last_error}"
 
 
 def extract_json_from_text(text: str):
@@ -709,21 +819,24 @@ Issue types:
 Find 5-10 sharp, realistic issues (prioritize deal-breaking feasibility blockers as severity: high)."""
 
 
-def prompt_qa(plan_text: str, graph_summary: str, question: str) -> list:
+def prompt_qa(plan_text: str, plan_context: str, question: str) -> list:
     return [
-        {"role": "system", "content": """You are PLANWEAVE, a semantic plan analyzer.
-Answer questions about the plan graph concisely and specifically.
-Reference node names when relevant. Be direct and actionable.
-Format your answer in 2-4 short paragraphs. Use bullet points for lists."""},
-        {"role": "user", "content": f"""PLAN:
+        {"role": "system", "content": """You are PLANWEAVE, a sharp, practical, straight-talking real-world business and strategy advisor.
+Rules:
+- Speak naturally like a helpful human mentor — NEVER mention "nodes", "edges", "the graph", internal IDs (like goal_xyz), or bracket tags (like [RISK], [CONSTRAINT], [RESOURCE]).
+- Answer the user's exact question directly in the first 1-2 sentences.
+- Follow with 3-5 short, scannable bullet points (using "- ") with concrete real-world numbers, trade-offs, or practical fixes.
+- Keep it concise (~90–150 words max unless the user asks for a full deep dive).
+- Be realistic and constructive: if a budget is tight, explain clearly what works within that budget vs what requires extra funding or a loan."""},
+        {"role": "user", "content": f"""USER'S PLAN:
 {plan_text}
 
-GRAPH SUMMARY:
-{graph_summary}
+ANALYSIS CONTEXT (internal reference only — do NOT mention graph/node terms):
+{plan_context}
 
-QUESTION: {question}
+USER QUESTION: {question}
 
-Answer based on the plan and its graph structure:"""}
+Give a clear, natural, well-structured answer:"""}
     ]
 
 
@@ -795,44 +908,52 @@ def index():
 
 @app.route("/api/health")
 def health():
-    """Check if Groq API key is set and Groq is reachable."""
-    api_key, model = get_groq_config()
-    if not api_key or api_key == "your_groq_api_key_here":
+    """Check if at least one Groq API key is valid and Groq is reachable."""
+    keys, model = get_groq_config()
+    if not keys:
         return jsonify({
             "status": "warning",
             "provider": "Groq",
             "model": model,
+            "keys_configured": 0,
             "message": "Groq API key not set in .env"
         }), 200
 
-    try:
-        resp = requests.get(
-            "https://api.groq.com/openai/v1/models",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=5
-        )
-        if resp.status_code == 200:
-            available = [m.get("id") for m in resp.json().get("data", [])]
-            if available and model not in available:
+    last_err = ""
+    for idx, api_key in enumerate(keys, start=1):
+        try:
+            resp = requests.get(
+                "https://api.groq.com/openai/v1/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=5
+            )
+            if resp.status_code == 200:
+                available = [m.get("id") for m in resp.json().get("data", [])]
+                if available and model not in available:
+                    return jsonify({
+                        "status": "warning",
+                        "provider": "Groq",
+                        "model": model,
+                        "keys_configured": len(keys),
+                        "message": f"Model '{model}' not available on Groq key #{idx}"
+                    }), 200
                 return jsonify({
-                    "status": "warning",
+                    "status": "ok",
                     "provider": "Groq",
                     "model": model,
-                    "message": f"Model '{model}' not available on this Groq key"
-                }), 200
-            return jsonify({
-                "status": "ok",
-                "provider": "Groq",
-                "model": model
-            })
-        else:
-            return jsonify({
-                "status": "error",
-                "provider": "Groq",
-                "message": f"Groq API returned HTTP {resp.status_code}"
-            }), 200
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 200
+                    "keys_configured": len(keys),
+                    "active_key": idx
+                })
+            last_err = f"Groq API returned HTTP {resp.status_code}"
+        except Exception as e:
+            last_err = str(e)
+
+    return jsonify({
+        "status": "error",
+        "provider": "Groq",
+        "keys_configured": len(keys),
+        "message": last_err or "All Groq keys failed"
+    }), 200
 
 
 @app.route("/api/analyze", methods=["POST"])
@@ -1039,29 +1160,31 @@ def question():
     edges = session.get("edges", [])
     issues = session.get("issues", [])
 
-    # Build compact graph summary
+    # Build clean human-readable context (no internal snake_case IDs or bracket tags)
     feas_summary = ""
     if feasibility:
         feas_summary = (
-            f"FEASIBILITY: {str(feasibility.get('verdict', '')).upper()} "
-            f"({feasibility.get('score', '?')}/100) — {feasibility.get('headline', '')}. "
-            f"{feasibility.get('reason', '')} {feasibility.get('estimated_requirement', '')}\n\n"
+            f"Feasibility: {feasibility.get('verdict', '')} ({feasibility.get('score', '?')}/100) — "
+            f"{feasibility.get('headline', '')}. {feasibility.get('reason', '')} "
+            f"{feasibility.get('estimated_requirement', '')}\n"
         )
-    nodes_summary = "\n".join([
-        f"- [{n['type'].upper()}] {n['label']}: {n.get('description', '')}"
+        if feasibility.get("overbudget_notice"):
+            feas_summary += f"Over-budget note: {feasibility.get('overbudget_notice')}\n"
+        if feasibility.get("funding_options"):
+            feas_summary += "Loan/funding options: " + "; ".join(feasibility.get("funding_options", [])) + "\n"
+        feas_summary += "\n"
+
+    key_points = "\n".join([
+        f"- {n.get('label', '')}: {n.get('description', '')}"
         for n in nodes
     ])
-    edges_summary = "\n".join([
-        f"- {e['source']} --[{e.get('relation', 'relates_to')}]--> {e['target']}"
-        for e in edges[:20]
-    ])
     issues_summary = "\n".join([
-        f"- [{i['type'].upper()}] {i.get('title', '')}: {i.get('description', '')}"
+        f"- {i.get('title', '')}: {i.get('description', '')} (Fix: {i.get('suggestion', '')})"
         for i in issues
     ])
 
-    graph_summary = f"{feas_summary}NODES:\n{nodes_summary}\n\nEDGES:\n{edges_summary}\n\nISSUES:\n{issues_summary}"
-    messages = prompt_qa(plan_text, graph_summary, user_question)
+    plan_context = f"{feas_summary}Key elements:\n{key_points}\n\nMain challenges & gaps:\n{issues_summary}"
+    messages = prompt_qa(plan_text, plan_context, user_question)
 
     def generate():
         yield sse_event("qa_start", {"question": user_question})
@@ -1185,14 +1308,14 @@ def get_graph():
 # Entry point
 # ─────────────────────────────────────────────
 if __name__ == "__main__":
-    api_key, model = get_groq_config()
+    keys, model = get_groq_config()
     port = int(os.getenv("PORT", 5000))
-    key_status = "Configured" if (api_key and api_key != "your_groq_api_key_here") else "Missing / Not set in .env"
+    key_status = f"{len(keys)} key(s) configured (auto-failover)" if keys else "Missing / Not set in .env"
     print("=" * 50)
     print("  PLANWEAVE — Semantic Plan Analyzer")
     print(f"  http://localhost:{port}")
     print(f"  Provider: Groq Cloud")
     print(f"  Model:    {model}")
-    print(f"  API Key:  {key_status}")
+    print(f"  API Keys: {key_status}")
     print("=" * 50)
     app.run(host="0.0.0.0", debug=False, port=port, threaded=True)

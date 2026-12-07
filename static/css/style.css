@@ -1214,9 +1214,42 @@ html, body {
 .qa-bubble.assistant {
   background: var(--bg-deepest);
   border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
+  color: #CBD5E1;
   align-self: flex-start;
   max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qa-bubble.assistant p {
+  margin: 0;
+  line-height: 1.55;
+}
+
+.qa-bubble.assistant strong {
+  color: #F8FAFC;
+  font-weight: 600;
+}
+
+.qa-bubble.assistant ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qa-bubble.assistant li {
+  line-height: 1.5;
+}
+
+.qa-bubble.assistant code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 1px 5px;
+  border-radius: 4px;
 }
 
 .qa-bubble.streaming { opacity: 0.9; }

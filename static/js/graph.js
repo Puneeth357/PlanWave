@@ -1054,14 +1054,18 @@ function toggleIssues() {
   if (panel.classList.contains('open')) {
     closeIssuesPanel();
   } else {
+    closeQAPanel();
+    closeInspector();
     renderIssuesPanel();
-    panel.classList.add('open');
+    panel.classList.remove('hidden');
+    requestAnimationFrame(() => panel.classList.add('open'));
     document.getElementById('panel-backdrop').classList.remove('hidden');
   }
 }
 
 function closeIssuesPanel() {
-  document.getElementById('issues-panel').classList.remove('open');
+  const panel = document.getElementById('issues-panel');
+  if (panel) panel.classList.remove('open');
   document.getElementById('panel-backdrop').classList.add('hidden');
 }
 
@@ -1105,7 +1109,6 @@ function renderIssuesPanel() {
 function closeAllPanels() {
   closeIssuesPanel();
   closeQAPanel();
-  closeAddPanel();
   closeInspector();
 }
 

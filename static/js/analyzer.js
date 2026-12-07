@@ -39,12 +39,15 @@ async function startAnalysis() {
   // Generate new session ID
   APP.sessionId = 'sess_' + Date.now().toString(36);
 
-  // Reset graph state
+  // Reset graph state & panels so AI always thinks 100% freshly
   graphState.nodes = [];
   graphState.edges = [];
   graphState.issues = [];
   APP.renderedCinematic = false;
   hideFeasibilityCard();
+  closeAllPanels();
+  const qaBox = document.getElementById('qa-messages');
+  if (qaBox) qaBox.innerHTML = '';
 
   // Switch immediately to hi-tech canvas & show holographic scanner
   switchToGraphMode();
@@ -368,52 +371,6 @@ function renderFeasibilityCard(data) {
   }
 }
 
-// ─── Incremental update ───────────────────────────────────────────
-async function submitUpdate() {
-  const newInfo = document.getElementById('add-input').value.trim();
-  if (!newInfo) {
-    showToast('Please enter new information.');
-    return;
-  }
-
-  if (!APP.sessionId) {
-    showToast('Analyze a plan first.');
-    return;
-  }
-
-  const btn = document.querySelector('.add-panel-body .btn');
-  btn.disabled = true;
-  btn.textContent = 'Integrating…';
-
-  try {
-    const res = await fetch('/api/update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        new_info: newInfo,
-        session_id: APP.sessionId
-      })
-    });
-
-    await consumeSSE(res, async (event) => {
-      if (event.type === 'update_delta') {
-        const { new_nodes, new_edges, merged_nodes } = event.payload;
-        mergeNodeUpdates(merged_nodes || []);
-        addNodesToGraph(new_nodes || [], new_edges || []);
-        showToast(`Added ${(new_nodes || []).length} new nodes`);
-      }
-    });
-
-  } catch (err) {
-    showToast(`Update error: ${err.message}`);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Integrate Info';
-    document.getElementById('add-input').value = '';
-    closeAddPanel();
-  }
-}
-
 // ─── Q&A ──────────────────────────────────────────────────────────
 let qaStreamingBubble = null;
 
@@ -431,7 +388,7 @@ async function askQuestion(question) {
     return;
   }
 
-  showQAPanel();
+  showQAPanel(true);
 
   const messages = document.getElementById('qa-messages');
 
@@ -469,10 +426,10 @@ async function askQuestion(question) {
           started = true;
         }
         fullAnswer += event.payload.token;
-        // Render as simple text with line breaks
-        aiBubble.textContent = fullAnswer;
+        aiBubble.innerHTML = formatQAMarkdown(fullAnswer);
         messages.scrollTop = messages.scrollHeight;
       } else if (event.type === 'qa_done') {
+        aiBubble.innerHTML = formatQAMarkdown(fullAnswer);
         aiBubble.classList.remove('streaming');
       }
     });
@@ -482,25 +439,67 @@ async function askQuestion(question) {
   }
 }
 
+// ─── Safe clean Markdown renderer for Q&A bubbles ─────────────────
+function formatQAMarkdown(raw) {
+  if (!raw) return '';
+  // Escape HTML first to prevent XSS
+  const escaped = raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+  const inline = (str) => str
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+  const lines = escaped.split(/\r?\n/);
+  let html = '';
+  let inList = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (inList) { html += '</ul>'; inList = false; }
+      continue;
+    }
+
+    const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/) || trimmed.match(/^\d+\.\s+(.*)$/);
+    if (bulletMatch) {
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += `<li>${inline(bulletMatch[1])}</li>`;
+    } else {
+      if (inList) { html += '</ul>'; inList = false; }
+      const headingMatch = trimmed.match(/^#{1,3}\s+(.*)$/);
+      if (headingMatch) {
+        html += `<p class="qa-heading"><strong>${inline(headingMatch[1])}</strong></p>`;
+      } else {
+        html += `<p>${inline(trimmed)}</p>`;
+      }
+    }
+  }
+  if (inList) html += '</ul>';
+  return html;
+}
+
 // ─── Panel visibility ─────────────────────────────────────────────
-function showQAPanel() {
-  closeAddPanel();
+function showQAPanel(forceOpen = false) {
+  const panel = document.getElementById('qa-panel');
+  if (panel.classList.contains('open')) {
+    if (!forceOpen) closeQAPanel();
+    return;
+  }
+  closeIssuesPanel();
   closeInspector();
-  document.getElementById('qa-panel').classList.add('open');
+  panel.classList.remove('hidden');
+  requestAnimationFrame(() => panel.classList.add('open'));
+  document.getElementById('panel-backdrop').classList.remove('hidden');
 }
 
 function closeQAPanel() {
-  document.getElementById('qa-panel').classList.remove('open');
-}
-
-function showAddPanel() {
-  closeQAPanel();
-  closeInspector();
-  document.getElementById('add-panel').classList.add('open');
-}
-
-function closeAddPanel() {
-  document.getElementById('add-panel').classList.remove('open');
+  const panel = document.getElementById('qa-panel');
+  if (panel) panel.classList.remove('open');
+  document.getElementById('panel-backdrop').classList.add('hidden');
 }
 
 // ─── Utility ──────────────────────────────────────────────────────
