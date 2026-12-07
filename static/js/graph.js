@@ -190,6 +190,9 @@ function initGraph() {
   svg.on('dblclick.zoom', null);
   svg.on('dblclick', () => resetZoom());
 
+  // Prevent Android/iOS long-press Copy/Select popup while dragging graph nodes
+  svg.on('contextmenu', (event) => event.preventDefault());
+
   // Click empty space to clear selection
   svg.on('click', () => {
     selectedNodeId = null;
